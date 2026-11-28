@@ -1,0 +1,413 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:ideaboard/ai_service.dart';
+import 'package:ideaboard/board_controller.dart';
+import 'package:ideaboard/canvas_viewport.dart';
+import 'package:ideaboard/document.dart';
+import 'package:ideaboard/storage.dart';
+
+BoardObject rectangle(
+  String id, {
+  double x = 10,
+  double y = 20,
+  String layer = 'ink',
+  List<String> sources = const [],
+}) => BoardObject(
+  id: id,
+  kind: ObjectKind.shape,
+  layerId: layer,
+  bounds: Rect.fromLTWH(x, y, 100, 60),
+  sourceIds: sources,
+);
+
+void main() {
+  test('Save failure cannot resurrect an older queued revision', () async {
+    final store = _ControlledStore();
+    final errors = <FileSystemException>[];
+    final queue = DocumentSaveQueue(store, onError: errors.add);
+    final first = BoardDocument.empty().copyWith(revision: 1);
+    queue.enqueue(first);
+    final failing = queue.flush();
+    final latest = first.copyWith(name: 'latest', revision: 2);
+    queue.enqueue(latest);
+    store.writes.first.completeError(const FileSystemException('disk full'));
+    expect(await failing, false);
+    expect(queue.hasPending, true);
+    expect(errors, hasLength(1));
+    final retry = queue.flush();
+    expect(store.attempts.last.revision, 2);
+    store.writes.last.complete();
+    expect(await retry, true);
+    expect(queue.hasPending, false);
+    expect(await queue.flush(), true);
+    expect(store.attempts.map((d) => d.revision), [1, 2]);
+    expect(() => queue.enqueue(first), throwsStateError);
+  });
+
+  test(
+    'Flush drains edits added while storage is awaiting completion',
+    () async {
+      final store = _ControlledStore();
+      final queue = DocumentSaveQueue(store);
+      final first = BoardDocument.empty().copyWith(revision: 1);
+      queue.enqueue(first);
+      final flushed = queue.flush();
+      queue.enqueue(first.copyWith(revision: 2));
+      store.writes.first.complete();
+      await Future<void>.delayed(Duration.zero);
+      expect(store.attempts.map((d) => d.revision), [1, 2]);
+      store.writes.last.complete();
+      expect(await flushed, true);
+      expect(queue.hasPending, false);
+    },
+  );
+
+  test(
+    'Decoded image cache enforces byte budget and disposes offscreen entries',
+    () async {
+      final cache = DecodedImageCache(maxBytes: 32);
+      addTearDown(cache.dispose);
+      Future<Image> image() {
+        final recorder = PictureRecorder();
+        Canvas(recorder).drawRect(const Rect.fromLTWH(0, 0, 2, 2), Paint());
+        final picture = recorder.endRecording();
+        return picture.toImage(2, 2).whenComplete(picture.dispose);
+      }
+
+      cache.put('a', await image());
+      cache.put('b', await image());
+      cache.put('c', await image());
+      expect(cache.bytes, 32);
+      expect(cache.images.keys, ['b', 'c']);
+      cache.retain({'b'});
+      expect(cache.images.keys, ['b']);
+      expect(cache.bytes, 16);
+    },
+  );
+
+  test('Portable JSON preserves media, vector data and original links', () {
+    final raw = BoardObject(
+      id: 'raw',
+      kind: ObjectKind.stroke,
+      bounds: const Rect.fromLTWH(-100, 50, 80, 60),
+      points: [
+        const InkPoint(
+          Offset.zero,
+          pressure: 0.4,
+          tilt: 0.2,
+          timestamp: 123,
+          device: 'stylus',
+        ),
+        const InkPoint(Offset(80, 60)),
+      ],
+    );
+    final image = BoardObject(
+      id: 'photo',
+      kind: ObjectKind.image,
+      bounds: const Rect.fromLTWH(100, 200, 50, 50),
+      data: base64Encode([1, 2, 3]),
+    );
+    final doc = BoardDocument.empty().copyWith(
+      pages: [
+        BoardPage(
+          id: 'p1',
+          name: '図',
+          objects: [
+            raw,
+            rectangle('semantic', sources: ['raw']),
+            image,
+          ],
+        ),
+        BoardPage(
+          id: 'p2',
+          name: 'メモ',
+          layers: [const BoardLayer('l2', 'Locked', locked: true)],
+        ),
+      ],
+    );
+    final restored = BoardDocument.decode(doc.encode());
+    expect(restored.encode(), doc.encode());
+    expect(restored.pages.first.objects.first.points.first.pressure, 0.4);
+    expect(restored.pages.first.objects[1].sourceIds, ['raw']);
+    expect(base64Decode(restored.pages.first.objects.last.data!), [1, 2, 3]);
+    expect(restored.pages.last.layers.single.locked, true);
+  });
+
+  test('JSON rejects unsupported versions, unsafe IDs, invalid coordinates and references', () {
+    final source = BoardDocument.empty()
+        .copyWith(
+          pages: [
+            BoardPage(id: 'page', name: 'Page', objects: [rectangle('box')]),
+          ],
+        )
+        .encode();
+    for (final change in <void Function(Map<String, dynamic>)>[
+      (j) => j['version'] = 2,
+      (j) => j['id'] = '..\\outside',
+      (j) => j['pages'] = [],
+      (j) => j['pages'][0]['objects'][0]['w'] = -1,
+      (j) => j['pages'][0]['objects'][0]['x'] = 1e12,
+      (j) => j['pages'][0]['objects'][0]['layer'] = 'missing',
+      (j) => j['pages'][0]['objects'][0]['sources'] = ['missing'],
+      (j) => j['pages'][0]['objects'].add(j['pages'][0]['objects'][0]),
+    ]) {
+      final json = jsonDecode(source) as Map<String, dynamic>;
+      change(json);
+      expect(
+        () => BoardDocument.decode(jsonEncode(json)),
+        throwsFormatException,
+      );
+    }
+  });
+
+  test('Index finds negative, zero-width and oversized objects among 10,000 vectors', () {
+    final index = SpatialIndex();
+    final objects = List.generate(
+      10000,
+      (i) => rectangle('o$i', x: (i % 100) * 600, y: (i ~/ 100) * 600),
+    );
+    index.rebuild([
+      ...objects,
+      rectangle('negative', x: -600, y: -600),
+      BoardObject(
+        id: 'large',
+        kind: ObjectKind.shape,
+        bounds: const Rect.fromLTWH(-10000, -10000, 100000, 100000),
+      ),
+      BoardObject(
+        id: 'vertical',
+        kind: ObjectKind.shape,
+        shape: ShapeKind.line,
+        bounds: const Rect.fromLTWH(-100, 0, 0, 100),
+      ),
+    ]);
+    expect(index.query(const Rect.fromLTWH(-610, -610, 150, 100)), {
+      'negative',
+      'large',
+    });
+    expect(index.query(const Rect.fromLTWH(-105, 30, 10, 10)), {
+      'vertical',
+      'large',
+    });
+    expect(index.query(const Rect.fromLTWH(0, 0, 200, 200)), {'o0', 'large'});
+    final stopwatch = Stopwatch()..start();
+    for (var i = 0; i < 1000; i++) {
+      expect(
+        index.queryObjects(const Rect.fromLTWH(0, 0, 800, 600)).length,
+        lessThan(10),
+      );
+    }
+    stopwatch.stop();
+    // This measures spatial query, not GPU frame time on a target device.
+    // ignore: avoid_print
+    print(
+      '10,000-vector spatial query: ${stopwatch.elapsedMicroseconds / 1000} us/query',
+    );
+  });
+
+  test('World/screen transform preserves zoom anchor and clamps zoom', () {
+    final view = ViewTransform()..translation = const Offset(-120, 80);
+    const screen = Offset(300, 200);
+    final anchor = view.toWorld(screen);
+    view.zoomAt(screen, 3);
+    expect(view.toWorld(screen), anchor);
+    expect(view.toScreen(anchor), screen);
+    view.zoomAt(screen, 1000);
+    expect(view.scale, 8);
+    expect(view.toWorld(screen), anchor);
+    view.zoomAt(screen, 0.00001);
+    expect(view.scale, 0.05);
+  });
+
+  test('Hit testing follows actual ink and reversed line endpoints', () {
+    final ink = BoardObject(
+      id: 'ink',
+      kind: ObjectKind.stroke,
+      bounds: const Rect.fromLTWH(100, 100, 100, 100),
+      points: [const InkPoint(Offset.zero), const InkPoint(Offset(100, 100))],
+    );
+    expect(hitTestObject(ink, const Offset(150, 150), 3), true);
+    expect(hitTestObject(ink, const Offset(100, 200), 3), false);
+    final reverse = BoardObject(
+      id: 'reverse',
+      kind: ObjectKind.shape,
+      shape: ShapeKind.arrow,
+      bounds: const Rect.fromLTWH(0, 0, 100, 100),
+      points: [const InkPoint(Offset(100, 0)), const InkPoint(Offset(0, 100))],
+    );
+    expect(hitTestObject(reverse, const Offset(90, 10), 3), true);
+    expect(hitTestObject(reverse, const Offset(90, 90), 3), false);
+  });
+
+  test('Multi-object move and delete are atomic; redo increments revision', () {
+    final controller = BoardController(BoardDocument.empty());
+    addTearDown(controller.dispose);
+    controller.addObjects([rectangle('a'), rectangle('b', x: 300)]);
+    controller.replaceObjects(
+      controller.selected
+          .map((o) => o.translated(const Offset(-50, 80)))
+          .toList(),
+    );
+    final movedRevision = controller.document.revision;
+    controller.undo();
+    expect(controller.page.objects.first.bounds.topLeft, const Offset(10, 20));
+    controller.redo();
+    expect(
+      controller.page.objects.first.bounds.topLeft,
+      const Offset(-40, 100),
+    );
+    expect(controller.document.revision, greaterThan(movedRevision));
+    controller.select({'a', 'b'});
+    controller.deleteSelection();
+    expect(controller.page.objects, isEmpty);
+    controller.undo();
+    expect(controller.page.objects, hasLength(2));
+  });
+
+  test(
+    'Locked/hidden layers cannot be edited; page undo restores a valid page',
+    () {
+      final controller = BoardController(BoardDocument.empty());
+      addTearDown(controller.dispose);
+      controller.addObjects([rectangle('a')]);
+      controller.updateLayer(
+        controller.page.layers.single.copyWith(locked: true),
+      );
+      expect(controller.hitTest(const Offset(20, 30), 3), isNull);
+      expect(controller.activeLayerId, isNull);
+      expect(controller.selection, isEmpty);
+      expect(
+        () => controller.replaceObjects([rectangle('a', x: 50)]),
+        throwsStateError,
+      );
+      controller.undo();
+      controller.addPage();
+      expect(controller.document.pages, hasLength(2));
+      controller.undo();
+      expect(controller.page.objects.single.id, 'a');
+      controller.redo();
+      expect(controller.document.pages, hasLength(2));
+    },
+  );
+
+  test('AI proposals are read-only until approval, reject stale edits and preserve raw input', () {
+    final controller = BoardController(BoardDocument.empty());
+    addTearDown(controller.dispose);
+    final raw = BoardObject(
+      id: 'raw',
+      kind: ObjectKind.stroke,
+      bounds: const Rect.fromLTWH(0, 0, 10, 10),
+      points: [const InkPoint(Offset.zero), const InkPoint(Offset(10, 10))],
+    );
+    controller.addObjects([raw]);
+    final proposal = AIProposal(
+      documentId: controller.document.id,
+      pageId: controller.page.id,
+      baseRevision: controller.document.revision,
+      explanation: 'recognize',
+      operations: [
+        AIOperation(
+          AIOperationKind.create,
+          rectangle('semantic', sources: ['raw']),
+        ),
+      ],
+    );
+    final decoded = AIProposal.fromJson(proposal.toJson());
+    expect(decoded.preview(controller).pages.single.objects, hasLength(2));
+    expect(controller.page.objects, hasLength(1));
+    decoded.apply(controller);
+    expect(controller.page.objects, hasLength(2));
+    expect(() => decoded.apply(controller), throwsStateError);
+    controller.select({'raw'});
+    expect(controller.deleteSelection, throwsStateError);
+    final overwrite = AIProposal(
+      documentId: controller.document.id,
+      pageId: controller.page.id,
+      baseRevision: controller.document.revision,
+      explanation: 'bad',
+      operations: [
+        AIOperation(
+          AIOperationKind.update,
+          raw.translated(const Offset(10, 20)),
+        ),
+      ],
+    );
+    expect(() => overwrite.preview(controller), throwsStateError);
+    controller.undo();
+    expect(controller.page.objects.single.id, 'raw');
+    final token = AICancellation()..cancel();
+    expect(token.throwIfCancelled, throwsStateError);
+  });
+
+  test(
+    'AI command API rejects malformed operations and locked layer creation',
+    () {
+      expect(
+        () => AIOperation.fromJson({'operation': 'delete_everything'}),
+        throwsFormatException,
+      );
+      final controller = BoardController(BoardDocument.empty());
+      addTearDown(controller.dispose);
+      controller.updateLayer(
+        controller.page.layers.single.copyWith(locked: true),
+      );
+      final proposal = AIProposal(
+        documentId: controller.document.id,
+        pageId: controller.page.id,
+        baseRevision: controller.document.revision,
+        explanation: 'locked',
+        operations: [AIOperation(AIOperationKind.create, rectangle('new'))],
+      );
+      expect(() => proposal.preview(controller), throwsStateError);
+    },
+  );
+
+  test('Store saves, replaces and recovers interrupted replacement without data loss', () async {
+    final directory = await Directory.systemTemp.createTemp('ideaboard-store-');
+    addTearDown(() => directory.delete(recursive: true));
+    final store = DocumentStore(directory);
+    final document = BoardDocument.empty();
+    await store.save(document);
+    final next = document.copyWith(name: 'updated', revision: 1);
+    await store.save(next);
+    expect((await store.loadAll()).single.name, 'updated');
+    final target = File(
+      '${directory.path}${Platform.pathSeparator}${document.id}.json',
+    );
+    await target.rename(
+      '${directory.path}${Platform.pathSeparator}${document.id}.bak',
+    );
+    expect((await store.loadAll()).single.revision, 1);
+    await store.save(next.copyWith(revision: 2));
+    expect((await store.loadAll()).single.revision, 2);
+    expect(await directory.list().length, 1);
+    await target.writeAsBytes([0xff, 0xfe, 0x00]);
+    final other = BoardDocument.empty().copyWith(name: 'other');
+    await store.save(other);
+    final loaded = await store.loadAll();
+    expect(loaded.single.name, 'other');
+    expect(store.quarantined, ['${document.id}.json']);
+    expect(await target.exists(), isFalse);
+    final kept = await Directory(
+      '${directory.path}${Platform.pathSeparator}quarantine',
+    ).list().toList();
+    expect(kept, hasLength(1));
+  });
+}
+
+class _ControlledStore extends DocumentStore {
+  _ControlledStore() : super(Directory('unused-test-store'));
+  final List<BoardDocument> attempts = [];
+  final List<Completer<void>> writes = [];
+  @override
+  Future<void> save(BoardDocument document) {
+    attempts.add(document);
+    final completion = Completer<void>();
+    writes.add(completion);
+    return completion.future;
+  }
+}
