@@ -12,7 +12,10 @@ import 'package:win32/win32.dart' show WindowsException;
 
 import 'board_controller.dart';
 import 'canvas_viewport.dart';
+import 'color_picker.dart';
 import 'document.dart';
+import 'handwriting.dart';
+import 'shape_geometry.dart';
 import 'storage.dart';
 
 Future<void> main() async {
@@ -477,8 +480,10 @@ class CanvasPage extends StatefulWidget {
     required this.saveLabel,
     required this.saveFailed,
     this.enabled = true,
+    this.recognizer,
   });
   final bool enabled;
+  final HandwritingRecognizer? recognizer;
   final BoardDocument document;
   final ValueChanged<BoardDocument> onChanged;
   final Future<void> Function() onBack;
@@ -494,14 +499,18 @@ class _CanvasPageState extends State<CanvasPage> {
   late final BoardController _board;
   final ViewTransform _view = ViewTransform();
   BoardTool _tool = BoardTool.pen;
-  ShapeKind _shape = ShapeKind.rectangle;
-  int _color = 0xff27334d;
-  double _penWidth = 3;
+  ShapePreset _preset = basicPresets.first;
+  DrawStyle _style = const DrawStyle();
+  EraserMode _eraserMode = EraserMode.partial;
+  bool _snap = false;
   bool _leftPanel = true;
-  bool _rightPanel = false;
+  bool _rightPanel = true;
   bool _fingerDrawing = false;
   int _lastRevision = 0;
   Size _canvasSize = Size.zero;
+  final List<String> _pendingInk = [];
+  late final HandwritingRecognizer _recognizer =
+      widget.recognizer ?? createPlatformRecognizer();
 
   @override
   void initState() {
@@ -542,6 +551,10 @@ class _CanvasPageState extends State<CanvasPage> {
   }
 
   Future<void> _editText(Offset position, BoardObject? original) async {
+    if (original != null && original.kind != ObjectKind.text) {
+      await _editLabel(original);
+      return;
+    }
     final pageId = _board.page.id;
     final layer = original?.layerId ?? _board.activeLayerId;
     if (layer == null) {
@@ -560,7 +573,7 @@ class _CanvasPageState extends State<CanvasPage> {
       widget.onError(StateError('ページが変更されました。もう一度お試しください。'));
       return;
     }
-    final fontSize = original?.width ?? 22;
+    final fontSize = original?.width ?? _style.fontSize;
     final painter = TextPainter(
       text: TextSpan(
         text: text,
@@ -594,7 +607,7 @@ class _CanvasPageState extends State<CanvasPage> {
             ),
             text: text,
             width: fontSize,
-            color: _color,
+            color: _style.color,
             layerId: layer,
           ),
         ]);
@@ -605,6 +618,95 @@ class _CanvasPageState extends State<CanvasPage> {
     } on FormatException catch (error) {
       widget.onError(error);
     }
+  }
+
+  /// Edits the label shown inside a shape or along a line.
+  Future<void> _editLabel(BoardObject original) async {
+    final pageId = _board.page.id;
+    final text = await _askText('ラベルを編集', original.text, multiline: true);
+    if (!mounted || !widget.enabled || text == null) return;
+    final current = _board.index[original.id];
+    if (_board.page.id != pageId || current == null) {
+      widget.onError(StateError('対象の図形が見つかりません。'));
+      return;
+    }
+    _apply([current], (o) => o.copyWith(text: text.trim()));
+  }
+
+  void _apply(
+    List<BoardObject> objects,
+    BoardObject Function(BoardObject) change,
+  ) {
+    if (objects.isEmpty) return;
+    try {
+      _board.replaceObjects(objects.map(change).toList());
+    } on StateError catch (error) {
+      widget.onError(error);
+    } on FormatException catch (error) {
+      widget.onError(error);
+    }
+  }
+
+  void _run(VoidCallback action) {
+    try {
+      action();
+    } on StateError catch (error) {
+      widget.onError(error);
+    } on FormatException catch (error) {
+      widget.onError(error);
+    }
+  }
+
+  List<BoardObject> get _pendingStrokes => [
+    for (final id in _pendingInk)
+      if (_board.index[id] case final o?
+          when o.kind == ObjectKind.stroke && _board.isEditable(o))
+        o,
+  ];
+
+  /// Recognises the selected strokes (or, with [pending], the strokes just
+  /// written with the handwriting tool) and replaces them with text, keeping
+  /// the original ink.
+  Future<void> _convertHandwriting({bool pending = false}) async {
+    final selected = _board.selected;
+    final strokes = pending
+        ? _pendingStrokes
+        : selected.every((o) => o.kind == ObjectKind.stroke)
+        ? selected
+        : <BoardObject>[];
+    if (strokes.isEmpty) {
+      widget.onError(StateError('変換する手書きを書くか選択してください。'));
+      return;
+    }
+    final pageId = _board.page.id;
+    final candidates = _recognizer.isSupported
+        ? _recognizer.recognize(strokes)
+        : Future<List<String>>.error(
+            StateError('この端末では手書き認識に対応していません。文字を入力してください。'),
+          );
+    final text = await showHandwritingDialog(
+      context,
+      strokes: strokes,
+      candidates: candidates,
+    );
+    if (!mounted || !widget.enabled || text == null) return;
+    if (_board.page.id != pageId) {
+      widget.onError(StateError('ページが変更されました。もう一度お試しください。'));
+      return;
+    }
+    final ids = strokes.map((s) => s.id).toList();
+    _run(() {
+      _board.convertHandwriting(
+        ids,
+        recognizedText(strokes, text, strokes.first.layerId),
+      );
+      // Converted ink must not come back as "pending" after a restore.
+      setState(
+        pending
+            ? _pendingInk.clear
+            : () => _pendingInk.removeWhere(ids.contains),
+      );
+    });
   }
 
   Future<void> _image() async {
@@ -818,38 +920,6 @@ class _CanvasPageState extends State<CanvasPage> {
             ),
             contentPadding: const EdgeInsets.symmetric(horizontal: 4),
           ),
-        const Divider(height: 32),
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 16),
-          child: Text('オブジェクト', style: TextStyle(fontWeight: FontWeight.w600)),
-        ),
-        ..._board.page.objects.reversed
-            .take(100)
-            .map(
-              (o) => ListTile(
-                dense: true,
-                leading: Icon(_objectIcon(o.kind), size: 18),
-                selected: _board.selection.contains(o.id),
-                title: Text(
-                  o.kind == ObjectKind.text ? o.text : _objectLabel(o.kind),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12),
-                ),
-                onTap: _board.isEditable(o)
-                    ? () {
-                        _board.select({o.id});
-                        setState(
-                          () => _view.translation =
-                              _canvasSize.center(Offset.zero) -
-                              o.bounds.center * _view.scale,
-                        );
-                      }
-                    : null,
-              ),
-            ),
-        if (_board.page.objects.length > 100)
-          const Padding(padding: EdgeInsets.all(16), child: Text('最新100件を表示中')),
       ],
     ),
   );
@@ -874,74 +944,402 @@ class _CanvasPageState extends State<CanvasPage> {
         ),
       );
 
-  Widget _properties() => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Row(
-        children: [
-          const Expanded(
-            child: Text(
-              '選択オブジェクト',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-          if (_board.selection.isNotEmpty)
-            IconButton(
-              tooltip: '選択を削除',
-              onPressed: _delete,
-              icon: const Icon(Icons.delete_outline, size: 20),
-            ),
-        ],
+  Widget _sectionTitle(String label) => Padding(
+    padding: const EdgeInsets.only(top: 16, bottom: 6),
+    child: Text(
+      label,
+      style: const TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w600,
+        color: Color(0xff737d93),
       ),
-      const SizedBox(height: 8),
-      if (_board.selection.isEmpty)
-        const Text(
-          '選択ツールでオブジェクトを選んで、移動・編集できます。',
-          style: TextStyle(fontSize: 12, color: Color(0xff737d93)),
-        )
-      else ...[
-        Text('${_board.selection.length}件を選択中'),
-        if (_board.selected.length == 1) ...[
-          const SizedBox(height: 12),
-          Text(_objectLabel(_board.selected.single.kind)),
-          const SizedBox(height: 6),
-          Text(
-            'X ${_board.selected.single.bounds.left.toStringAsFixed(1)}  '
-            'Y ${_board.selected.single.bounds.top.toStringAsFixed(1)}',
-            style: const TextStyle(fontSize: 12),
-          ),
-          Text(
-            '${_board.selected.single.bounds.width.toStringAsFixed(1)} × '
-            '${_board.selected.single.bounds.height.toStringAsFixed(1)}',
-            style: const TextStyle(fontSize: 12),
-          ),
-          const SizedBox(height: 12),
-          OutlinedButton.icon(
-            onPressed: _resizeSelected,
-            icon: const Icon(Icons.open_in_full, size: 16),
-            label: const Text('サイズを編集'),
-          ),
-          if (_board.selected.single.kind == ObjectKind.text)
-            TextButton.icon(
-              onPressed: () => _editText(
-                _board.selected.single.bounds.topLeft,
-                _board.selected.single,
+    ),
+  );
+
+  Widget _colorButton(
+    String label,
+    int? color, {
+    required ValueChanged<int?> onChanged,
+    bool allowNone = false,
+    Key? key,
+  }) => OutlinedButton(
+    key: key,
+    onPressed: () async {
+      final choice = await showColorPicker(
+        context,
+        initial: color,
+        title: label,
+        allowNone: allowNone,
+      );
+      if (choice != null && mounted) onChanged(choice.color);
+    },
+    style: OutlinedButton.styleFrom(
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _ColorDot(color),
+        const SizedBox(width: 6),
+        Text(label, style: const TextStyle(fontSize: 12)),
+      ],
+    ),
+  );
+
+  Widget _menu<T>({
+    required String tooltip,
+    required Widget child,
+    required List<T> values,
+    required Widget Function(T) item,
+    required ValueChanged<T> onSelected,
+    T? selected,
+    Key? key,
+  }) => PopupMenuButton<T>(
+    key: key,
+    tooltip: tooltip,
+    initialValue: selected,
+    onSelected: onSelected,
+    itemBuilder: (context) => [
+      for (final value in values)
+        PopupMenuItem(value: value, child: item(value)),
+    ],
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      child: child,
+    ),
+  );
+
+  Widget _properties() {
+    final selected = _board.selected;
+    final single = selected.length == 1 ? selected.single : null;
+    final lines = selected.where(isLineObject).toList();
+    final closed = selected.where(isClosedShape).toList();
+    final texts = selected.where((o) => o.kind == ObjectKind.text).toList();
+    final strokable = selected
+        .where((o) => o.kind != ObjectKind.text && o.kind != ObjectKind.image)
+        .toList();
+    final fillable = [...closed, ...texts];
+    final labelled = [...closed, ...lines];
+    final strokesOnly =
+        selected.isNotEmpty &&
+        selected.every((o) => o.kind == ObjectKind.stroke);
+    final restorable =
+        single != null &&
+        single.kind == ObjectKind.text &&
+        single.sourceIds.any(
+          (id) =>
+              _board.index[id]?.layerId == BoardController.handwritingLayerId,
+        );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                '選択オブジェクト',
+                style: TextStyle(fontWeight: FontWeight.w600),
               ),
-              icon: const Icon(Icons.edit_outlined, size: 16),
-              label: const Text('文字を編集'),
             ),
+            if (selected.isNotEmpty) ...[
+              IconButton(
+                tooltip: '複製 (Ctrl+D)',
+                onPressed: () => _run(_board.duplicateSelection),
+                icon: const Icon(Icons.copy_all_outlined, size: 20),
+              ),
+              IconButton(
+                tooltip: '選択を削除',
+                onPressed: _delete,
+                icon: const Icon(Icons.delete_outline, size: 20),
+              ),
+            ],
+          ],
+        ),
+        if (selected.isEmpty)
+          const Text(
+            '選択ツールでオブジェクトを選んで、移動・変形・スタイル変更ができます。'
+            'ダブルクリックで図形にラベルを入力できます。',
+            style: TextStyle(fontSize: 12, color: Color(0xff737d93)),
+          )
+        else ...[
+          Text(
+            single == null
+                ? '${selected.length}件を選択中'
+                : single.kind == ObjectKind.shape
+                ? _shapeLabel(single.shape)
+                : _objectLabel(single.kind),
+            style: const TextStyle(fontSize: 12),
+          ),
+          if (strokesOnly || restorable) ...[
+            const SizedBox(height: 8),
+            if (strokesOnly)
+              FilledButton.tonalIcon(
+                key: const ValueKey('convert-handwriting'),
+                onPressed: _convertHandwriting,
+                icon: const Icon(Icons.text_fields, size: 16),
+                label: const Text('文字に変換'),
+              ),
+            if (restorable)
+              OutlinedButton.icon(
+                key: const ValueKey('restore-handwriting'),
+                onPressed: () =>
+                    _run(() => _board.restoreHandwriting(single.id)),
+                icon: const Icon(Icons.gesture, size: 16),
+                label: const Text('手書きに戻す'),
+              ),
+          ],
+          _sectionTitle('スタイル'),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              _colorButton(
+                texts.length == selected.length ? '文字色' : '線の色',
+                selected.first.color,
+                key: const ValueKey('prop-color'),
+                onChanged: (c) {
+                  setState(() => _style = _style.copyWith(color: c));
+                  _apply(selected, (o) => o.copyWith(color: c));
+                },
+              ),
+              if (fillable.isNotEmpty)
+                _colorButton(
+                  '塗りつぶし',
+                  fillable.first.fillColor,
+                  allowNone: true,
+                  key: const ValueKey('prop-fill'),
+                  onChanged: (c) =>
+                      _apply(fillable, (o) => o.copyWith(fillColor: c)),
+                ),
+              if (labelled.isNotEmpty)
+                _colorButton(
+                  'ラベル色',
+                  labelled.first.textColor,
+                  onChanged: (c) =>
+                      _apply(labelled, (o) => o.copyWith(textColor: c)),
+                ),
+            ],
+          ),
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (strokable.isNotEmpty)
+                _menu<double>(
+                  tooltip: '線幅',
+                  values: const [1, 2, 3, 5, 8, 12, 20],
+                  selected: strokable.first.width,
+                  item: (w) => Text('${w.toStringAsFixed(0)} px'),
+                  onSelected: (w) =>
+                      _apply(strokable, (o) => o.copyWith(width: w)),
+                  child: Text(
+                    '線幅 ${strokable.first.width.toStringAsFixed(1)}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              if ([...lines, ...closed].isNotEmpty)
+                _menu<LineDash>(
+                  tooltip: '線種',
+                  values: LineDash.values,
+                  selected: [...lines, ...closed].first.dash,
+                  item: (d) => _DashPreview(d),
+                  onSelected: (d) =>
+                      _apply([...lines, ...closed], (o) => o.copyWith(dash: d)),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('線種 ', style: TextStyle(fontSize: 12)),
+                      _DashPreview([...lines, ...closed].first.dash),
+                    ],
+                  ),
+                ),
+              if (texts.isNotEmpty || labelled.isNotEmpty)
+                _menu<double>(
+                  tooltip: '文字サイズ',
+                  values: const [10, 12, 14, 16, 20, 24, 32, 48, 64],
+                  item: (s) => Text('${s.toStringAsFixed(0)} pt'),
+                  onSelected: (s) => _apply(
+                    [...texts, ...labelled],
+                    (o) => o.kind == ObjectKind.text
+                        ? _refitText(o.copyWith(width: s))
+                        : o.copyWith(fontSize: s),
+                  ),
+                  child: const Text('文字サイズ', style: TextStyle(fontSize: 12)),
+                ),
+            ],
+          ),
+          if (lines.isNotEmpty)
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final start in [true, false])
+                  _menu<ArrowHead>(
+                    key: ValueKey('prop-${start ? 'start' : 'end'}-head'),
+                    tooltip: start ? '始点' : '終点',
+                    values: ArrowHead.values,
+                    selected: start
+                        ? lines.first.startHead
+                        : lines.first.endHead,
+                    item: (h) => Text(_headLabel(h)),
+                    onSelected: (h) => _apply(
+                      lines,
+                      (o) => start
+                          ? o.copyWith(startHead: h)
+                          : o.copyWith(endHead: h),
+                    ),
+                    child: Text(
+                      '${start ? '始点' : '終点'}: ${_headLabel(start ? lines.first.startHead : lines.first.endHead)}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                _menu<ShapeKind>(
+                  tooltip: '線の種類',
+                  values: const [
+                    ShapeKind.line,
+                    ShapeKind.curve,
+                    ShapeKind.elbow,
+                  ],
+                  item: (k) => Text(_shapeLabel(k)),
+                  onSelected: (k) => _apply(lines, (o) {
+                    final points = lineControlPoints(o);
+                    return withLinePoints(o.copyWith(shape: k), [
+                      points.first,
+                      if (k == ShapeKind.curve)
+                        defaultCurveHandle(points.first, points.last),
+                      points.last,
+                    ]);
+                  }),
+                  child: const Text('線の種類', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
+          if (closed.isNotEmpty)
+            _menu<ShapePreset>(
+              tooltip: '図形の変更',
+              values: [...basicPresets, ...flowchartPresets],
+              item: (p) => Row(
+                children: [
+                  _PresetIcon(p),
+                  const SizedBox(width: 8),
+                  Text(p.label),
+                ],
+              ),
+              onSelected: (p) =>
+                  _apply(closed, (o) => o.copyWith(shape: p.shape)),
+              child: const Text('図形の変更', style: TextStyle(fontSize: 12)),
+            ),
+          _sectionTitle('配置'),
+          Wrap(
+            children: [
+              for (final (order, icon, label) in const [
+                (ZOrder.front, Icons.flip_to_front, '最前面へ (Ctrl+Shift+])'),
+                (ZOrder.forward, Icons.arrow_upward, '前面へ (Ctrl+])'),
+                (ZOrder.backward, Icons.arrow_downward, '背面へ (Ctrl+[)'),
+                (ZOrder.back, Icons.flip_to_back, '最背面へ (Ctrl+Shift+[)'),
+              ])
+                IconButton(
+                  tooltip: label,
+                  onPressed: () => _run(() => _board.reorderSelection(order)),
+                  icon: Icon(icon, size: 20),
+                ),
+            ],
+          ),
+          if (selected.length >= 2)
+            Wrap(
+              children: [
+                for (final (mode, icon, label) in const [
+                  (AlignMode.left, Icons.align_horizontal_left, '左揃え'),
+                  (AlignMode.center, Icons.align_horizontal_center, '左右中央揃え'),
+                  (AlignMode.right, Icons.align_horizontal_right, '右揃え'),
+                  (AlignMode.top, Icons.align_vertical_top, '上揃え'),
+                  (AlignMode.middle, Icons.align_vertical_center, '上下中央揃え'),
+                  (AlignMode.bottom, Icons.align_vertical_bottom, '下揃え'),
+                ])
+                  IconButton(
+                    tooltip: label,
+                    onPressed: () => _run(() => _board.alignSelection(mode)),
+                    icon: Icon(icon, size: 20),
+                  ),
+                if (selected.length >= 3) ...[
+                  IconButton(
+                    tooltip: '左右に整列',
+                    onPressed: () => _run(
+                      () => _board.distributeSelection(horizontal: true),
+                    ),
+                    icon: const Icon(Icons.horizontal_distribute, size: 20),
+                  ),
+                  IconButton(
+                    tooltip: '上下に整列',
+                    onPressed: () => _run(
+                      () => _board.distributeSelection(horizontal: false),
+                    ),
+                    icon: const Icon(Icons.vertical_distribute, size: 20),
+                  ),
+                ],
+              ],
+            ),
+          if (single != null) ...[
+            _sectionTitle('位置とサイズ'),
+            Text(
+              'X ${single.bounds.left.toStringAsFixed(1)}  '
+              'Y ${single.bounds.top.toStringAsFixed(1)}   '
+              '${single.bounds.width.toStringAsFixed(1)} × '
+              '${single.bounds.height.toStringAsFixed(1)}',
+              style: const TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _resizeSelected,
+                  icon: const Icon(Icons.open_in_full, size: 16),
+                  label: const Text('サイズを編集'),
+                ),
+                if (single.kind == ObjectKind.text)
+                  TextButton.icon(
+                    onPressed: () => _editText(single.bounds.topLeft, single),
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    label: const Text('文字を編集'),
+                  ),
+                if (single.kind == ObjectKind.shape ||
+                    single.kind == ObjectKind.connector)
+                  TextButton.icon(
+                    onPressed: () => _editLabel(single),
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    label: const Text('ラベルを編集'),
+                  ),
+              ],
+            ),
+          ],
         ],
       ],
-    ],
-  );
+    );
+  }
+
+  /// Re-measures a text box after its font size changed.
+  BoardObject _refitText(BoardObject text) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text.text,
+        style: TextStyle(fontSize: text.width),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: math.max(320, text.bounds.width));
+    final result = text.copyWith(
+      bounds: Rect.fromLTWH(
+        text.bounds.left,
+        text.bounds.top,
+        math.max(text.bounds.width, painter.width + 8),
+        painter.height + 8,
+      ),
+    );
+    painter.dispose();
+    return result;
+  }
 
   Future<void> _resizeSelected() async {
     if (_board.selected.length != 1) return;
     final original = _board.selected.single;
-    if (original.kind == ObjectKind.stroke) {
-      widget.onError(StateError('元の手書きデータを保持するため、ストロークのサイズ編集は未対応です。'));
-      return;
-    }
     final result = await _askText(
       'サイズを編集（幅, 高さ）',
       '${original.bounds.width.round()}, ${original.bounds.height.round()}',
@@ -956,60 +1354,23 @@ class _CanvasPageState extends State<CanvasPage> {
       widget.onError(const FormatException('幅と高さを正の数で入力してください（例: 200, 100）。'));
       return;
     }
-    final width = parts[0]!;
-    final height = parts[1]!;
-    final bounds = Rect.fromLTWH(
-      original.bounds.left,
-      original.bounds.top,
-      width,
-      height,
+    final current = _board.index[original.id];
+    if (current == null) return;
+    _apply(
+      [current],
+      (o) => resizeObject(
+        o,
+        Rect.fromLTWH(o.bounds.left, o.bounds.top, parts[0]!, parts[1]!),
+      ),
     );
-    // Keep the signed endpoints of a line in sync with its new bounding box.
-    final points = original.points
-        .map(
-          (p) => InkPoint(
-            Offset(
-              original.bounds.width == 0
-                  ? 0
-                  : p.position.dx * width / original.bounds.width,
-              original.bounds.height == 0
-                  ? 0
-                  : p.position.dy * height / original.bounds.height,
-            ),
-            pressure: p.pressure,
-            tilt: p.tilt,
-            timestamp: p.timestamp,
-            device: p.device,
-          ),
-        )
-        .toList();
-    try {
-      _board.replaceObjects([
-        BoardObject(
-          id: original.id,
-          kind: original.kind,
-          bounds: bounds,
-          layerId: original.layerId,
-          color: original.color,
-          width: original.width,
-          text: original.text,
-          shape: original.shape,
-          points: points,
-          data: original.data,
-          sourceIds: original.sourceIds,
-          childIds: original.childIds,
-        ),
-      ]);
-    } on StateError catch (error) {
-      widget.onError(error);
-    }
   }
 
   Future<void> _showProperties() async {
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (context) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: AnimatedBuilder(
             animation: _board,
@@ -1031,11 +1392,29 @@ class _CanvasPageState extends State<CanvasPage> {
         style: IconButton.styleFrom(
           backgroundColor: _tool == tool ? const Color(0xffeef0ff) : null,
         ),
-        onPressed: () => setState(() => _tool = tool),
+        onPressed: () => setState(() {
+          if (tool == BoardTool.pen || tool == BoardTool.handwriting) {
+            _board.select({});
+          }
+          _tool = tool;
+        }),
         icon: Icon(icon),
       ),
     ),
   );
+
+  /// Applies a tool-bar style change to the current style and, with the
+  /// select tool, to the selection.
+  void _setStyle(
+    DrawStyle style,
+    BoardObject Function(BoardObject)? change, {
+    bool Function(BoardObject)? where,
+  }) {
+    setState(() => _style = style);
+    if (change != null && _tool == BoardTool.select) {
+      _apply(_board.selected.where(where ?? (_) => true).toList(), change);
+    }
+  }
 
   Widget _tools(bool phone) => Container(
     color: Colors.white,
@@ -1054,88 +1433,144 @@ class _CanvasPageState extends State<CanvasPage> {
                 children: [
                   _toolButton(BoardTool.select, Icons.near_me_outlined, '選択'),
                   _toolButton(BoardTool.pen, Icons.edit_outlined, 'ペン'),
+                  _toolButton(
+                    BoardTool.handwriting,
+                    Icons.gesture,
+                    '手書き文字（書いて文字に変換）',
+                  ),
                   _toolButton(BoardTool.eraser, Icons.auto_fix_normal, '消しゴム'),
+                  if (_tool == BoardTool.eraser)
+                    TextButton(
+                      key: const ValueKey('eraser-mode'),
+                      onPressed: () => setState(
+                        () => _eraserMode = _eraserMode == EraserMode.partial
+                            ? EraserMode.object
+                            : EraserMode.partial,
+                      ),
+                      child: Text(
+                        _eraserMode == EraserMode.partial ? '部分消去' : 'オブジェクト消去',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
                   _toolButton(BoardTool.pan, Icons.pan_tool_outlined, '移動'),
                   _toolButton(BoardTool.text, Icons.title, 'テキスト'),
-                  _toolButton(BoardTool.shape, Icons.crop_square, '図形'),
+                  Tooltip(
+                    message: '図形: ${_preset.label}',
+                    child: IconButton(
+                      key: const ValueKey('tool-shape'),
+                      isSelected: _tool == BoardTool.shape,
+                      style: IconButton.styleFrom(
+                        backgroundColor: _tool == BoardTool.shape
+                            ? const Color(0xffeef0ff)
+                            : null,
+                      ),
+                      onPressed: () => setState(() => _tool = BoardTool.shape),
+                      icon: _PresetIcon(_preset),
+                    ),
+                  ),
+                  PopupMenuButton<ShapePreset>(
+                    key: const ValueKey('shape-gallery'),
+                    tooltip: '図形の一覧',
+                    onSelected: (preset) => setState(() {
+                      _preset = preset;
+                      _tool = BoardTool.shape;
+                    }),
+                    itemBuilder: (context) => [
+                      _ShapeGalleryEntry(selected: _preset),
+                    ],
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Icon(Icons.expand_more, size: 18),
+                    ),
+                  ),
                   IconButton(
                     tooltip: '画像を追加',
                     onPressed: _image,
                     icon: const Icon(Icons.add_photo_alternate_outlined),
                   ),
-                  const SizedBox(width: 12),
-                  PopupMenuButton<ShapeKind>(
-                    tooltip: '図形の種類',
-                    initialValue: _shape,
-                    onSelected: (value) => setState(() {
-                      _shape = value;
-                      _tool = BoardTool.shape;
-                    }),
-                    itemBuilder: (context) => ShapeKind.values
-                        .map(
-                          (s) => PopupMenuItem(
-                            value: s,
-                            child: Text(_shapeLabel(s)),
-                          ),
-                        )
-                        .toList(),
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Row(
-                        children: [
-                          Text(_shapeLabel(_shape)),
-                          const Icon(Icons.expand_more, size: 16),
-                        ],
-                      ),
-                    ),
-                  ),
-                  PopupMenuButton<int>(
-                    tooltip: '色',
-                    onSelected: (value) {
-                      setState(() => _color = value);
-                      if (_board.selected.isNotEmpty &&
-                          _tool == BoardTool.select) {
-                        _board.replaceObjects(
-                          _board.selected
-                              .map((o) => o.copyWith(color: value))
-                              .toList(),
+                  const SizedBox(height: 32, child: VerticalDivider(width: 20)),
+                  IconButton(
+                    key: const ValueKey('style-color'),
+                    tooltip: '線・文字の色',
+                    onPressed: () async {
+                      final choice = await showColorPicker(
+                        context,
+                        initial: _style.color,
+                        title: '線・文字の色',
+                      );
+                      if (choice?.color case final color? when mounted) {
+                        _setStyle(
+                          _style.copyWith(color: color),
+                          (o) => o.copyWith(color: color),
                         );
                       }
                     },
-                    itemBuilder: (context) =>
-                        const [
-                              0xff27334d,
-                              0xff6366f1,
-                              0xffe65e78,
-                              0xff2a9d8f,
-                              0xffe8a333,
-                            ]
-                            .map(
-                              (color) => PopupMenuItem(
-                                value: color,
-                                child: Icon(Icons.circle, color: Color(color)),
-                              ),
-                            )
-                            .toList(),
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Icon(Icons.circle, color: Color(_color), size: 24),
+                    icon: _ColorDot(_style.color, size: 22),
+                  ),
+                  IconButton(
+                    key: const ValueKey('style-fill'),
+                    tooltip: '塗りつぶし',
+                    onPressed: () async {
+                      final choice = await showColorPicker(
+                        context,
+                        initial: _style.fill ?? 0xffdbeafe,
+                        title: '塗りつぶし',
+                        allowNone: true,
+                      );
+                      if (choice != null && mounted) {
+                        _setStyle(
+                          _style.copyWith(fill: choice.color),
+                          (o) => o.copyWith(fillColor: choice.color),
+                          where: (o) =>
+                              isClosedShape(o) || o.kind == ObjectKind.text,
+                        );
+                      }
+                    },
+                    icon: Stack(
+                      alignment: Alignment.bottomRight,
+                      children: [
+                        const Icon(Icons.format_color_fill),
+                        _ColorDot(_style.fill, size: 10),
+                      ],
                     ),
                   ),
-                  PopupMenuButton<double>(
+                  _menu<double>(
                     tooltip: '線幅',
-                    onSelected: (value) => setState(() => _penWidth = value),
-                    itemBuilder: (context) => [1.5, 3.0, 5.0, 8.0]
-                        .map(
-                          (w) => PopupMenuItem(
-                            value: w,
-                            child: Text('${w.toStringAsFixed(1)} px'),
-                          ),
-                        )
-                        .toList(),
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Text('${_penWidth.toStringAsFixed(1)} px'),
+                    values: const [1, 2, 3, 5, 8, 12, 20],
+                    selected: _style.width,
+                    item: (w) => Text('${w.toStringAsFixed(0)} px'),
+                    onSelected: (w) => _setStyle(
+                      _style.copyWith(width: w),
+                      (o) => o.copyWith(width: w),
+                      where: (o) =>
+                          o.kind != ObjectKind.text &&
+                          o.kind != ObjectKind.image,
+                    ),
+                    child: Text('${_style.width.toStringAsFixed(0)} px'),
+                  ),
+                  _menu<LineDash>(
+                    tooltip: '線種',
+                    values: LineDash.values,
+                    selected: _style.dash,
+                    item: (d) => _DashPreview(d),
+                    onSelected: (d) => _setStyle(
+                      _style.copyWith(dash: d),
+                      (o) => o.copyWith(dash: d),
+                      where: (o) =>
+                          o.kind == ObjectKind.shape ||
+                          o.kind == ObjectKind.connector,
+                    ),
+                    child: _DashPreview(_style.dash),
+                  ),
+                  IconButton(
+                    key: const ValueKey('snap'),
+                    tooltip: _snap ? 'グリッドにスナップ: オン' : 'グリッドにスナップ: オフ',
+                    isSelected: _snap,
+                    onPressed: () => setState(() => _snap = !_snap),
+                    icon: const Icon(Icons.grid_off),
+                    selectedIcon: const Icon(
+                      Icons.grid_on,
+                      color: Color(0xff6366f1),
                     ),
                   ),
                   if (phone)
@@ -1222,7 +1657,7 @@ class _CanvasPageState extends State<CanvasPage> {
                     icon: const Icon(Icons.redo, size: 20),
                   ),
                 IconButton(
-                  tooltip: 'AIアシスタント',
+                  tooltip: 'プロパティ・AIパネル',
                   onPressed: desktop
                       ? () => setState(() => _rightPanel = !_rightPanel)
                       : _showAI,
@@ -1300,9 +1735,13 @@ class _CanvasPageState extends State<CanvasPage> {
                                     controller: _board,
                                     tool: _tool,
                                     enabled: widget.enabled,
-                                    shape: _shape,
-                                    color: _color,
-                                    penWidth: _penWidth,
+                                    preset: _preset,
+                                    style: _style,
+                                    eraserMode: _eraserMode,
+                                    snap: _snap,
+                                    onStroke: (stroke) => setState(
+                                      () => _pendingInk.add(stroke.id),
+                                    ),
                                     fingerDrawing: _fingerDrawing,
                                     transform: _view,
                                     onTransform: () => setState(() {}),
@@ -1371,6 +1810,53 @@ class _CanvasPageState extends State<CanvasPage> {
                                 ),
                               ),
                             ),
+                            if (_tool == BoardTool.handwriting &&
+                                _pendingStrokes.isNotEmpty)
+                              Positioned(
+                                top: 16,
+                                left: 0,
+                                right: 0,
+                                child: Center(
+                                  child: Material(
+                                    color: Colors.white,
+                                    elevation: 3,
+                                    borderRadius: BorderRadius.circular(24),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(4),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          FilledButton.icon(
+                                            key: const ValueKey(
+                                              'convert-pending',
+                                            ),
+                                            onPressed: () =>
+                                                _convertHandwriting(
+                                                  pending: true,
+                                                ),
+                                            icon: const Icon(
+                                              Icons.text_fields,
+                                              size: 18,
+                                            ),
+                                            label: Text(
+                                              '文字に変換 (${_pendingStrokes.length}画)',
+                                            ),
+                                          ),
+                                          IconButton(
+                                            tooltip: '手書きのまま残す',
+                                            onPressed: () =>
+                                                setState(_pendingInk.clear),
+                                            icon: const Icon(
+                                              Icons.close,
+                                              size: 18,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
                             if (!desktop)
                               Positioned(
                                 left: 16,
@@ -1393,9 +1879,9 @@ class _CanvasPageState extends State<CanvasPage> {
                             child: ListView(
                               padding: const EdgeInsets.all(20),
                               children: [
-                                const AIConnectionPanel(),
-                                const Divider(height: 40),
                                 _properties(),
+                                const Divider(height: 40),
+                                const AIConnectionPanel(),
                               ],
                             ),
                           ),
@@ -1558,12 +2044,38 @@ class _TextInputDialogState extends State<_TextInputDialog> {
 }
 
 String _shapeLabel(ShapeKind kind) => switch (kind) {
-  ShapeKind.rectangle => '矩形',
+  ShapeKind.rectangle => '四角形',
   ShapeKind.ellipse => '楕円',
-  ShapeKind.triangle => '三角形',
+  ShapeKind.triangle => '二等辺三角形',
   ShapeKind.diamond => 'ひし形',
   ShapeKind.line => '直線',
   ShapeKind.arrow => '矢印',
+  ShapeKind.roundedRectangle => '角丸四角形',
+  ShapeKind.rightTriangle => '直角三角形',
+  ShapeKind.parallelogram => '平行四辺形',
+  ShapeKind.trapezoid => '台形',
+  ShapeKind.pentagon => '五角形',
+  ShapeKind.hexagon => '六角形',
+  ShapeKind.octagon => '八角形',
+  ShapeKind.star => '星',
+  ShapeKind.plus => '十字',
+  ShapeKind.cloud => '雲',
+  ShapeKind.callout => '吹き出し',
+  ShapeKind.cylinder => '円柱（磁気ディスク）',
+  ShapeKind.document => '書類',
+  ShapeKind.terminator => '端子',
+  ShapeKind.predefinedProcess => '定義済み処理',
+  ShapeKind.manualInput => '手操作入力',
+  ShapeKind.curve => '曲線',
+  ShapeKind.elbow => 'カギ線',
+};
+
+String _headLabel(ArrowHead head) => switch (head) {
+  ArrowHead.none => 'なし',
+  ArrowHead.arrow => '矢印',
+  ArrowHead.triangle => '三角',
+  ArrowHead.circle => '円',
+  ArrowHead.diamond => 'ひし形',
 };
 
 String _objectLabel(ObjectKind kind) => switch (kind) {
@@ -1577,13 +2089,192 @@ String _objectLabel(ObjectKind kind) => switch (kind) {
   ObjectKind.aiResult => 'AI結果',
 };
 
-IconData _objectIcon(ObjectKind kind) => switch (kind) {
-  ObjectKind.stroke => Icons.edit_outlined,
-  ObjectKind.text => Icons.title,
-  ObjectKind.shape => Icons.crop_square,
-  ObjectKind.connector => Icons.arrow_forward,
-  ObjectKind.image => Icons.image_outlined,
-  ObjectKind.group => Icons.workspaces_outline,
-  ObjectKind.audio => Icons.mic_none,
-  ObjectKind.aiResult => Icons.auto_awesome_outlined,
-};
+/// Colour swatch; a null colour is drawn as "no fill".
+class _ColorDot extends StatelessWidget {
+  const _ColorDot(this.color, {this.size = 16});
+  final int? color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: size,
+    height: size,
+    decoration: BoxDecoration(
+      color: color == null ? Colors.white : Color(color!),
+      shape: BoxShape.circle,
+      border: Border.all(color: const Color(0xffb8c0d4)),
+    ),
+    child: color == null ? CustomPaint(painter: _NoneSlashPainter()) : null,
+  );
+}
+
+class _NoneSlashPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) => canvas.drawLine(
+    Offset(size.width * 0.2, size.height * 0.8),
+    Offset(size.width * 0.8, size.height * 0.2),
+    Paint()
+      ..color = const Color(0xffe11d48)
+      ..strokeWidth = 1.5,
+  );
+
+  @override
+  bool shouldRepaint(_NoneSlashPainter oldDelegate) => false;
+}
+
+class _DashPreview extends StatelessWidget {
+  const _DashPreview(this.dash);
+  final LineDash dash;
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    size: const Size(48, 14),
+    painter: _ObjectPreviewPainter(
+      BoardObject(
+        id: 'preview',
+        kind: ObjectKind.shape,
+        shape: ShapeKind.line,
+        bounds: const Rect.fromLTWH(2, 7, 44, 0),
+        width: 2,
+        dash: dash,
+        points: const [InkPoint(Offset.zero), InkPoint(Offset(44, 0))],
+      ),
+    ),
+  );
+}
+
+/// Small icon of a shape preset, drawn with the real shape renderer.
+class _PresetIcon extends StatelessWidget {
+  const _PresetIcon(this.preset);
+  final ShapePreset preset;
+  static const double size = 24;
+
+  @override
+  Widget build(BuildContext context) {
+    final inset = size * 0.12;
+    final area = Rect.fromLTWH(
+      inset,
+      inset,
+      size - inset * 2,
+      size - inset * 2,
+    );
+    final object = preset.isLine
+        ? withLinePoints(
+            BoardObject(
+              id: 'preview',
+              kind: ObjectKind.shape,
+              shape: preset.shape,
+              bounds: Rect.zero,
+              width: 1.5,
+              startHead: preset.startHead,
+              endHead: preset.endHead,
+            ),
+            [
+              area.bottomLeft,
+              if (preset.shape == ShapeKind.curve)
+                defaultCurveHandle(area.bottomLeft, area.topRight),
+              area.topRight,
+            ],
+          )
+        : BoardObject(
+            id: 'preview',
+            kind: ObjectKind.shape,
+            shape: preset.shape,
+            bounds: preset.square || preset.shape == ShapeKind.star
+                ? area
+                : Rect.fromCenter(
+                    center: area.center,
+                    width: area.width,
+                    height: area.height * 0.72,
+                  ),
+            width: 1.5,
+            fillColor: 0x226366f1,
+          );
+    return CustomPaint(
+      size: Size.square(size),
+      painter: _ObjectPreviewPainter(object),
+    );
+  }
+}
+
+class _ObjectPreviewPainter extends CustomPainter {
+  _ObjectPreviewPainter(this.object);
+  final BoardObject object;
+
+  @override
+  void paint(Canvas canvas, Size size) =>
+      BoardPainter.paintObject(canvas, object, null);
+
+  @override
+  bool shouldRepaint(_ObjectPreviewPainter oldDelegate) =>
+      oldDelegate.object != object;
+}
+
+/// PowerPoint-like grouped shape gallery shown inside a popup menu.
+class _ShapeGalleryEntry extends PopupMenuEntry<ShapePreset> {
+  const _ShapeGalleryEntry({required this.selected});
+  final ShapePreset selected;
+
+  @override
+  double get height => 320;
+
+  @override
+  bool represents(ShapePreset? value) => false;
+
+  @override
+  State<_ShapeGalleryEntry> createState() => _ShapeGalleryEntryState();
+}
+
+class _ShapeGalleryEntryState extends State<_ShapeGalleryEntry> {
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: 300,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final group in shapePresetGroups.entries) ...[
+            Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 4),
+              child: Text(
+                group.key,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xff737d93),
+                ),
+              ),
+            ),
+            Wrap(
+              spacing: 2,
+              runSpacing: 2,
+              children: [
+                for (final preset in group.value)
+                  Tooltip(
+                    message: preset.label,
+                    child: InkWell(
+                      key: ValueKey('preset-${preset.id}'),
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => Navigator.pop(context, preset),
+                      child: Container(
+                        padding: const EdgeInsets.all(5),
+                        decoration: BoxDecoration(
+                          color: preset.id == widget.selected.id
+                              ? const Color(0xffeef0ff)
+                              : null,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: _PresetIcon(preset),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    ),
+  );
+}

@@ -8,8 +8,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:ideaboard/board_controller.dart';
 import 'package:ideaboard/canvas_viewport.dart';
+import 'package:ideaboard/color_picker.dart';
 import 'package:ideaboard/document.dart';
+import 'package:ideaboard/handwriting.dart';
 import 'package:ideaboard/main.dart';
+import 'package:ideaboard/shape_geometry.dart';
 import 'package:ideaboard/storage.dart';
 
 void main() {
@@ -66,8 +69,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('canvas-input')), findsOneWidget);
-      await tester.tap(find.byTooltip('AIアシスタント'));
-      await tester.pumpAndSettle();
+      if (find.textContaining('AI連携は未接続').evaluate().isEmpty) {
+        await tester.tap(find.byTooltip('プロパティ・AIパネル'));
+        await tester.pumpAndSettle();
+      }
       expect(find.textContaining('AI連携は未接続'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -80,6 +85,8 @@ void main() {
     BoardTool tool = BoardTool.pen,
     bool finger = false,
     bool enabled = true,
+    ShapePreset? preset,
+    EraserMode eraserMode = EraserMode.partial,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -88,9 +95,9 @@ void main() {
             controller: board,
             enabled: enabled,
             tool: tool,
-            shape: ShapeKind.arrow,
-            color: 0xff27334d,
-            penWidth: 3,
+            preset: preset ?? presetById('arrow'),
+            style: const DrawStyle(color: 0xff27334d, width: 3),
+            eraserMode: eraserMode,
             fingerDrawing: finger,
             transform: view,
             onTransform: () {},
@@ -305,6 +312,158 @@ void main() {
     expect(latest!.pages.single.objects, isEmpty);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('Pen does not select its stroke; partial eraser splits once', (
+    tester,
+  ) async {
+    final board = BoardController(BoardDocument.empty());
+    addTearDown(board.dispose);
+    final view = ViewTransform();
+    await mountCanvas(tester, board, view);
+    final pen = await tester.startGesture(
+      const Offset(100, 200),
+      kind: PointerDeviceKind.mouse,
+    );
+    for (var i = 1; i <= 20; i++) {
+      await pen.moveTo(Offset(100 + i * 10.0, 200));
+    }
+    await pen.up();
+    expect(board.page.objects, hasLength(1));
+    expect(board.selection, isEmpty);
+    await mountCanvas(tester, board, view, tool: BoardTool.eraser);
+    final eraser = await tester.startGesture(
+      const Offset(200, 170),
+      kind: PointerDeviceKind.mouse,
+    );
+    await eraser.moveTo(const Offset(200, 230));
+    await eraser.up();
+    final pieces = board.page.objects;
+    expect(pieces, hasLength(2));
+    expect(pieces.every((o) => o.kind == ObjectKind.stroke), isTrue);
+    final cut = view.toWorld(const Offset(200, 200)).dx;
+    expect(pieces[0].bounds.right, lessThan(cut));
+    expect(pieces[1].bounds.left, greaterThan(cut));
+    board.undo();
+    expect(board.page.objects, hasLength(1));
+    expect(board.page.objects.single.bounds.width, closeTo(200, 1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Color picker returns ARGB from HEX with alpha', (tester) async {
+    ColorChoice? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async =>
+                result = await showColorPicker(context, initial: 0xff000000),
+            child: const Text('open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('color-hex')),
+      '#80FF0000',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('color-ok')));
+    await tester.pumpAndSettle();
+    expect(result?.color, 0x80ff0000);
+  });
+
+  testWidgets('Handwriting converts to text and can be restored', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    BoardDocument? latest;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (doc) => latest = doc,
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          recognizer: _FakeRecognizer(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tool-handwriting')));
+    await tester.pump();
+    final origin = tester.getTopLeft(
+      find.byKey(const ValueKey('canvas-input')),
+    );
+    for (final dx in [0.0, 40.0]) {
+      final gesture = await tester.startGesture(
+        origin + Offset(300 + dx, 200),
+        kind: PointerDeviceKind.mouse,
+      );
+      await gesture.moveBy(const Offset(20, 30));
+      await gesture.up();
+      await tester.pump();
+    }
+    expect(latest!.pages.single.objects, hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('convert-pending')));
+    await tester.pumpAndSettle();
+    expect(find.text('アイデア'), findsWidgets);
+    await tester.tap(find.byKey(const ValueKey('handwriting-apply')));
+    await tester.pumpAndSettle();
+    final page = latest!.pages.single;
+    final text = page.objects.singleWhere((o) => o.kind == ObjectKind.text);
+    expect(text.text, 'アイデア');
+    expect(text.sourceIds, hasLength(2));
+    final hidden = page.layers.singleWhere(
+      (l) => l.id == BoardController.handwritingLayerId,
+    );
+    expect(hidden.visible, isFalse);
+    expect(
+      page.objects
+          .where((o) => o.kind == ObjectKind.stroke)
+          .every((o) => o.layerId == hidden.id),
+      isTrue,
+    );
+    await tester.tap(find.byKey(const ValueKey('restore-handwriting')));
+    await tester.pumpAndSettle();
+    expect(
+      latest!.pages.single.objects.where((o) => o.kind == ObjectKind.text),
+      isEmpty,
+    );
+    expect(
+      latest!.pages.single.objects.every((o) => o.layerId != hidden.id),
+      isTrue,
+    );
+    final rewrite = await tester.startGesture(
+      origin + const Offset(500, 300),
+      kind: PointerDeviceKind.mouse,
+    );
+    await rewrite.moveBy(const Offset(20, 30));
+    await rewrite.up();
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('convert-pending')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('handwriting-apply')));
+    await tester.pumpAndSettle();
+    final rewritten = latest!.pages.single.objects.singleWhere(
+      (o) => o.kind == ObjectKind.text,
+    );
+    expect(rewritten.sourceIds, hasLength(1));
+    expect(
+      latest!.pages.single.objects.where(
+        (o) => o.kind == ObjectKind.stroke && o.layerId != hidden.id,
+      ),
+      hasLength(2),
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _MemoryStore extends DocumentStore {
@@ -316,4 +475,14 @@ class _MemoryStore extends DocumentStore {
   Future<void> save(BoardDocument document) async {
     _documents[document.id] = BoardDocument.decode(document.encode());
   }
+}
+
+class _FakeRecognizer implements HandwritingRecognizer {
+  @override
+  bool get isSupported => true;
+  @override
+  Future<List<String>> recognize(List<BoardObject> strokes) async => [
+    'アイデア',
+    'アイディア',
+  ];
 }

@@ -8,8 +8,14 @@ import 'package:flutter/services.dart';
 
 import 'board_controller.dart';
 import 'document.dart';
+import 'shape_geometry.dart';
 
-enum BoardTool { select, pen, eraser, text, shape, pan }
+enum BoardTool { select, pen, handwriting, eraser, text, shape, pan }
+
+/// Partial erasing splits strokes; object erasing removes whole objects.
+enum EraserMode { partial, object }
+
+const gridSize = 24.0;
 
 class ViewTransform {
   Offset translation = const Offset(80, 80);
@@ -33,31 +39,41 @@ class CanvasViewport extends StatefulWidget {
     super.key,
     required this.controller,
     required this.tool,
-    required this.shape,
-    required this.color,
-    required this.penWidth,
+    required this.preset,
+    required this.style,
     required this.fingerDrawing,
     required this.transform,
     required this.onTransform,
     required this.onEditText,
     required this.onError,
+    this.eraserMode = EraserMode.partial,
+    this.snap = false,
+    this.onStroke,
     this.enabled = true,
   });
   final bool enabled;
   final BoardController controller;
   final BoardTool tool;
-  final ShapeKind shape;
-  final int color;
-  final double penWidth;
+  final ShapePreset preset;
+  final DrawStyle style;
+  final EraserMode eraserMode;
+  final bool snap;
   final bool fingerDrawing;
   final ViewTransform transform;
   final VoidCallback onTransform;
+
+  /// Called for new text (object null) and for editing text / shape labels.
   final void Function(Offset, BoardObject?) onEditText;
   final void Function(Object) onError;
+
+  /// Notified of every stroke drawn with the handwriting tool.
+  final ValueChanged<BoardObject>? onStroke;
 
   @override
   State<CanvasViewport> createState() => _CanvasViewportState();
 }
+
+enum _Drag { none, move, resize, lineHandle }
 
 class _CanvasViewportState extends State<CanvasViewport> {
   final FocusNode _focus = FocusNode();
@@ -68,13 +84,21 @@ class _CanvasViewportState extends State<CanvasViewport> {
   final Set<String> _failed = {};
   final List<InkPoint> _ink = [];
   final Set<String> _erased = {};
+  final Map<String, List<BoardObject>> _pieces = {};
+  Set<String> _referenced = {};
+  Offset? _eraserLast;
   int? _pointer;
   Offset? _start;
   Offset? _end;
-  Offset _moveDelta = Offset.zero;
   bool _panning = false;
   bool _space = false;
   bool _marquee = false;
+  _Drag _drag = _Drag.none;
+  int _handle = -1;
+  BoardObject? _dragObject;
+  List<BoardObject> _preview = const [];
+  BoardObject? _draft;
+  BoardObject? _attachTarget;
   Set<String> _baseSelection = {};
   Duration? _lastTap;
   Offset? _lastTapPosition;
@@ -117,9 +141,16 @@ class _CanvasViewportState extends State<CanvasViewport> {
     _end = null;
     _ink.clear();
     _erased.clear();
-    _moveDelta = Offset.zero;
+    _pieces.clear();
+    _eraserLast = null;
     _panning = false;
     _marquee = false;
+    _drag = _Drag.none;
+    _handle = -1;
+    _dragObject = null;
+    _preview = const [];
+    _draft = null;
+    _attachTarget = null;
     _gestureTool = null;
   }
 
@@ -136,6 +167,155 @@ class _CanvasViewportState extends State<CanvasViewport> {
   );
 
   bool get _shift => HardwareKeyboard.instance.isShiftPressed;
+  double get _eraserRadius => 10 / view.scale;
+
+  Offset _snap(Offset point) => widget.snap
+      ? Offset(
+          (point.dx / gridSize).round() * gridSize,
+          (point.dy / gridSize).round() * gridSize,
+        )
+      : point;
+
+  /// The single selected object that shows handles, if any.
+  BoardObject? get _handleObject {
+    if (board.selection.length != 1) return null;
+    return board.index[board.selection.first];
+  }
+
+  static List<Offset> handlesOf(BoardObject object) {
+    if (isLineObject(object)) {
+      final points = lineControlPoints(object);
+      if (object.shape != ShapeKind.curve) return [points.first, points.last];
+      return [
+        points.first,
+        points.length >= 3
+            ? points[1]
+            : defaultCurveHandle(points.first, points.last),
+        points.last,
+      ];
+    }
+    final b = object.bounds;
+    return [
+      b.topLeft,
+      b.topCenter,
+      b.topRight,
+      b.centerRight,
+      b.bottomRight,
+      b.bottomCenter,
+      b.bottomLeft,
+      b.centerLeft,
+    ];
+  }
+
+  int _hitHandle(Offset world) {
+    final object = _handleObject;
+    if (object == null) return -1;
+    final handles = handlesOf(object);
+    final radius = 9 / view.scale;
+    for (var i = handles.length - 1; i >= 0; i--) {
+      if ((handles[i] - world).distance <= radius) return i;
+    }
+    return -1;
+  }
+
+  /// Object a line end can be glued to at [point].
+  BoardObject? _attachAt(Offset point, String? exclude) {
+    final candidates = board.index.queryObjects(
+      Rect.fromCircle(center: point, radius: 8 / view.scale),
+    );
+    for (final object in candidates.reversed) {
+      if (object.id == exclude ||
+          !board.isVisible(object) ||
+          isLineObject(object) ||
+          object.kind == ObjectKind.stroke) {
+        continue;
+      }
+      if (hitTestObject(object, point, 4 / view.scale)) return object;
+    }
+    return null;
+  }
+
+  Offset _constrainLine(Offset start, Offset end) {
+    final delta = end - start;
+    final angle =
+        (math.atan2(delta.dy, delta.dx) / (math.pi / 4)).round() *
+        (math.pi / 4);
+    return start + Offset(math.cos(angle), math.sin(angle)) * delta.distance;
+  }
+
+  Offset _constrainSquare(Offset start, Offset end) {
+    final delta = end - start;
+    final size = math.max(delta.dx.abs(), delta.dy.abs());
+    return start +
+        Offset(delta.dx < 0 ? -size : size, delta.dy < 0 ? -size : size);
+  }
+
+  BoardObject _buildShape(Offset rawStart, Offset rawEnd, {bool tap = false}) {
+    final preset = widget.preset;
+    final style = widget.style;
+    final start = _snap(rawStart);
+    var end = _snap(rawEnd);
+    if (tap) {
+      end =
+          start +
+          (preset.isLine
+              ? const Offset(160, 0)
+              : preset.square
+              ? const Offset(100, 100)
+              : const Offset(160, 100));
+    }
+    final layer = board.activeLayerId ?? 'ink';
+    if (preset.isLine) {
+      if (_shift) end = _constrainLine(start, end);
+      var line = withLinePoints(
+        BoardObject(
+          id: newId(),
+          kind: ObjectKind.shape,
+          bounds: Rect.zero,
+          shape: preset.shape,
+          layerId: layer,
+          color: style.color,
+          width: style.width,
+          dash: style.dash,
+          startHead: preset.startHead,
+          endHead: preset.endHead,
+        ),
+        [
+          start,
+          if (preset.shape == ShapeKind.curve) defaultCurveHandle(start, end),
+          end,
+        ],
+      );
+      final startTarget = _attachAt(rawStart, null);
+      final endTarget = _attachAt(rawEnd, null);
+      _attachTarget = endTarget;
+      if (startTarget != null || endTarget != null) {
+        line = resolveConnector(
+          line.copyWith(
+            startId: startTarget?.id,
+            endId: endTarget != null && endTarget.id != startTarget?.id
+                ? endTarget.id
+                : null,
+          ),
+          (id) => board.index[id],
+        );
+      }
+      return line;
+    }
+    if (preset.square || _shift) end = _constrainSquare(start, end);
+    return BoardObject(
+      id: newId(),
+      kind: ObjectKind.shape,
+      bounds: Rect.fromPoints(start, end),
+      shape: preset.shape,
+      layerId: layer,
+      color: style.color,
+      width: style.width,
+      dash: style.dash,
+      fillColor: style.fill,
+      fontSize: 16,
+    );
+  }
 
   void _down(PointerDownEvent event) {
     if (!widget.enabled) return;
@@ -158,23 +338,42 @@ class _CanvasViewportState extends State<CanvasViewport> {
         event.buttons == kMiddleMouseButton ||
         (event.kind == PointerDeviceKind.touch && !widget.fingerDrawing);
     if (_panning) return;
-    final tool = event.kind == PointerDeviceKind.invertedStylus
-        ? BoardTool.eraser
-        : widget.tool;
+    final inverted = event.kind == PointerDeviceKind.invertedStylus;
+    final tool = inverted ? BoardTool.eraser : widget.tool;
     _gestureTool = tool;
     switch (tool) {
       case BoardTool.pen:
+      case BoardTool.handwriting:
         _ink.add(_point(event));
       case BoardTool.eraser:
-        final hit = board.hitTest(_start!, 12 / view.scale);
-        if (hit != null) _erased.add(hit.id);
+        if (inverted || widget.eraserMode == EraserMode.partial) {
+          _referenced = {
+            for (final o in board.page.objects) ...[
+              ...o.sourceIds,
+              ...o.childIds,
+            ],
+          };
+          _eraserLast = _start;
+          _eraseSegment(_start!, _start!);
+        } else {
+          final hit = board.hitTest(_start!, _eraserRadius);
+          if (hit != null) _erased.add(hit.id);
+        }
       case BoardTool.select:
-        final hit = board.hitTest(_start!, 6 / view.scale);
         _baseSelection = Set.of(board.selection);
+        final handle = _hitHandle(_start!);
+        if (handle >= 0) {
+          _dragObject = _handleObject;
+          _handle = handle;
+          _drag = isLineObject(_dragObject!) ? _Drag.lineHandle : _Drag.resize;
+          break;
+        }
+        final hit = board.hitTest(_start!, 6 / view.scale);
         if (hit == null) {
           _marquee = true;
           if (!_shift) board.select({});
         } else {
+          _drag = _Drag.move;
           if (_shift) {
             final ids = Set<String>.of(board.selection);
             if (!ids.add(hit.id)) ids.remove(hit.id);
@@ -187,19 +386,54 @@ class _CanvasViewportState extends State<CanvasViewport> {
               event.timeStamp - _lastTap! < const Duration(milliseconds: 350) &&
               _lastTapPosition != null &&
               (event.localPosition - _lastTapPosition!).distance < 6 &&
-              hit.kind == ObjectKind.text) {
+              (hit.kind == ObjectKind.text || hit.kind == ObjectKind.shape)) {
             _cancel();
-            widget.onEditText(hit.bounds.topLeft, hit);
+            widget.onEditText(
+              hit.kind == ObjectKind.text
+                  ? hit.bounds.topLeft
+                  : hit.bounds.center,
+              hit,
+            );
           }
           _lastTap = event.timeStamp;
           _lastTapPosition = event.localPosition;
         }
-      case BoardTool.text:
       case BoardTool.shape:
+        _draft = _buildShape(_start!, _start!);
+      case BoardTool.text:
       case BoardTool.pan:
         break;
     }
     setState(() {});
+  }
+
+  void _eraseSegment(Offset a, Offset b) {
+    final radius = _eraserRadius;
+    for (final entry in _pieces.entries.toList()) {
+      var changed = false;
+      final next = <BoardObject>[];
+      for (final piece in entry.value) {
+        final result = eraseStroke(piece, a, b, radius);
+        if (result == null) {
+          next.add(piece);
+        } else {
+          next.addAll(result);
+          changed = true;
+        }
+      }
+      if (changed) _pieces[entry.key] = next;
+    }
+    final area = Rect.fromPoints(a, b).inflate(radius + 100);
+    for (final object in board.index.queryObjects(area)) {
+      if (_pieces.containsKey(object.id) ||
+          object.kind != ObjectKind.stroke ||
+          _referenced.contains(object.id) ||
+          !board.isEditable(object)) {
+        continue;
+      }
+      final result = eraseStroke(object, a, b, radius);
+      if (result != null) _pieces[object.id] = result;
+    }
   }
 
   void _move(PointerMoveEvent event) {
@@ -230,96 +464,180 @@ class _CanvasViewportState extends State<CanvasViewport> {
     _end = view.toWorld(event.localPosition);
     switch (_gestureTool) {
       case BoardTool.pen:
+      case BoardTool.handwriting:
         _ink.add(_point(event));
       case BoardTool.eraser:
-        final hit = board.hitTest(_end!, 12 / view.scale);
-        if (hit != null) _erased.add(hit.id);
+        if (_eraserLast != null) {
+          _eraseSegment(_eraserLast!, _end!);
+          _eraserLast = _end;
+        } else {
+          final hit = board.hitTest(_end!, _eraserRadius);
+          if (hit != null) _erased.add(hit.id);
+        }
       case BoardTool.select:
-        if (!_marquee) _moveDelta = _end! - _start!;
+        _updateDragPreview();
+      case BoardTool.shape:
+        _draft = _buildShape(_start!, _end!);
       default:
         break;
     }
     setState(() {});
   }
 
+  Offset get _moveDelta {
+    final delta = _end! - _start!;
+    if (!widget.snap || board.selection.isEmpty) return delta;
+    final origin = board.selected
+        .map((o) => o.bounds)
+        .reduce((a, b) => a.expandToInclude(b))
+        .topLeft;
+    return _snap(origin + delta) - origin;
+  }
+
+  void _updateDragPreview() {
+    switch (_drag) {
+      case _Drag.none:
+        break;
+      case _Drag.move:
+        final delta = _moveDelta;
+        _preview = delta == Offset.zero
+            ? const []
+            : board.withConnectors(board.movedSelection(delta));
+      case _Drag.resize:
+        _preview = board.withConnectors([
+          resizeObject(_dragObject!, _resizedRect()),
+        ]);
+      case _Drag.lineHandle:
+        _preview = board.withConnectors([_draggedLine()]);
+    }
+  }
+
+  Rect _resizedRect() {
+    final b = _dragObject!.bounds;
+    final p = _snap(_end!);
+    var left = b.left, top = b.top, right = b.right, bottom = b.bottom;
+    if (const [0, 6, 7].contains(_handle)) left = p.dx;
+    if (const [2, 3, 4].contains(_handle)) right = p.dx;
+    if (const [0, 1, 2].contains(_handle)) top = p.dy;
+    if (const [4, 5, 6].contains(_handle)) bottom = p.dy;
+    var rect = Rect.fromLTRB(
+      math.min(left, right),
+      math.min(top, bottom),
+      math.max(left, right),
+      math.max(top, bottom),
+    );
+    final keepAspect =
+        (_shift || _dragObject!.kind == ObjectKind.image) &&
+        _handle.isEven &&
+        b.width > 0 &&
+        b.height > 0;
+    if (keepAspect) {
+      final scale = math.max(rect.width / b.width, rect.height / b.height);
+      final size = Size(b.width * scale, b.height * scale);
+      final anchor = switch (_handle) {
+        0 => b.bottomRight,
+        2 => b.bottomLeft,
+        4 => b.topLeft,
+        _ => b.topRight,
+      };
+      final corner = Offset(
+        anchor.dx + (p.dx < anchor.dx ? -size.width : size.width),
+        anchor.dy + (p.dy < anchor.dy ? -size.height : size.height),
+      );
+      rect = Rect.fromPoints(anchor, corner);
+    }
+    return Rect.fromLTWH(
+      rect.left,
+      rect.top,
+      math.max(rect.width, 2),
+      math.max(rect.height, 2),
+    );
+  }
+
+  BoardObject _draggedLine() {
+    final line = _dragObject!;
+    final handles = handlesOf(line);
+    final last = handles.length - 1;
+    final isEnd = _handle == 0 || _handle == last;
+    var point = _snap(_end!);
+    if (isEnd && _shift) point = _constrainLine(handles[last - _handle], point);
+    handles[_handle] = point;
+    var result = withLinePoints(line, handles);
+    _attachTarget = null;
+    if (isEnd) {
+      final target = _attachAt(_end!, line.id);
+      _attachTarget = target;
+      final otherId = _handle == 0 ? line.endId : line.startId;
+      final id = target != null && target.id != otherId ? target.id : null;
+      result = _handle == 0
+          ? result.copyWith(startId: id)
+          : result.copyWith(endId: id);
+    }
+    return resolveConnector(result, (id) => board.index[id]);
+  }
+
   void _up(PointerUpEvent event) {
     _touches.remove(event.pointer);
     if (event.pointer != _pointer) return;
     if (!_panning && _start != null) {
+      _end = view.toWorld(event.localPosition);
       try {
         switch (_gestureTool) {
           case BoardTool.pen:
+          case BoardTool.handwriting:
             final layer = board.activeLayerId;
             if (layer == null) throw StateError('表示中の編集可能なレイヤーがありません。');
             final points = [..._ink, _point(event)];
-            final bounds = _inkBounds(points);
-            board.addObjects([
+            final stroke = strokeFromWorld(
               BoardObject(
-                id: newId(),
+                id: '',
                 kind: ObjectKind.stroke,
-                bounds: bounds,
+                bounds: Rect.zero,
                 layerId: layer,
-                color: widget.color,
-                width: widget.penWidth,
-                points: points
-                    .map(
-                      (p) => InkPoint(
-                        p.position - bounds.topLeft,
-                        pressure: p.pressure,
-                        tilt: p.tilt,
-                        timestamp: p.timestamp,
-                        device: p.device,
-                      ),
-                    )
-                    .toList(),
+                color: widget.style.color,
+                width: widget.style.width,
               ),
-            ]);
-          case BoardTool.shape:
-            final layer = board.activeLayerId;
-            if (layer == null) throw StateError('表示中の編集可能なレイヤーがありません。');
-            var end = view.toWorld(event.localPosition);
-            if ((end - _start!).distance < 3 / view.scale) {
-              end = _start! + const Offset(160, 100);
+              points,
+              newId(),
+            );
+            board.addObjects([stroke], select: false);
+            if (_gestureTool == BoardTool.handwriting) {
+              widget.onStroke?.call(stroke);
             }
-            final bounds = Rect.fromPoints(_start!, end);
-            board.addObjects([
-              BoardObject(
-                id: newId(),
-                kind: ObjectKind.shape,
-                bounds: bounds,
-                shape: widget.shape,
-                layerId: layer,
-                color: widget.color,
-                width: widget.penWidth,
-                points: [
-                  InkPoint(_start! - bounds.topLeft),
-                  InkPoint(end - bounds.topLeft),
-                ],
-              ),
-            ]);
+          case BoardTool.shape:
+            if (board.activeLayerId == null) {
+              throw StateError('表示中の編集可能なレイヤーがありません。');
+            }
+            final tap = (_end! - _start!).distance < 3 / view.scale;
+            board.addObjects([_buildShape(_start!, _end!, tap: tap)]);
           case BoardTool.text:
-            widget.onEditText(_start!, null);
+            widget.onEditText(_snap(_start!), null);
           case BoardTool.eraser:
-            if (_erased.isNotEmpty) {
+            if (_eraserLast != null) {
+              _eraseSegment(_eraserLast!, _end!);
+              board.splitObjects(Map.of(_pieces));
+            } else if (_erased.isNotEmpty) {
               board.select(_erased);
               board.deleteSelection();
             }
           case BoardTool.select:
             if (_marquee) {
-              final rect = Rect.fromPoints(
-                _start!,
-                view.toWorld(event.localPosition),
-              );
+              final rect = Rect.fromPoints(_start!, _end!);
               final ids = board.index
                   .queryObjects(rect)
                   .where((o) => o.bounds.inflate(1).overlaps(rect))
                   .map((o) => o.id)
                   .toSet();
               board.select({if (_shift) ..._baseSelection, ...ids});
-            } else if (_moveDelta.distance > 0) {
-              board.replaceObjects(
-                board.selected.map((o) => o.translated(_moveDelta)).toList(),
-              );
+            } else {
+              _updateDragPreview();
+              if (_drag == _Drag.move) {
+                final delta = _moveDelta;
+                if (delta != Offset.zero) board.moveSelection(delta);
+              } else if (_preview.isNotEmpty &&
+                  (_drag == _Drag.resize || _drag == _Drag.lineHandle)) {
+                board.replaceObjects([_preview.first]);
+              }
             }
           default:
             break;
@@ -352,47 +670,69 @@ class _CanvasViewportState extends State<CanvasViewport> {
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
     if (!widget.enabled) return KeyEventResult.ignored;
-    if (event.logicalKey == LogicalKeyboardKey.space) {
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.space) {
       _space = event is! KeyUpEvent;
       return KeyEventResult.handled;
     }
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    if (event.logicalKey == LogicalKeyboardKey.escape) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.escape) {
       setState(_cancel);
       board.select({});
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.delete ||
-        event.logicalKey == LogicalKeyboardKey.backspace) {
-      try {
-        board.deleteSelection();
-      } on StateError catch (error) {
-        widget.onError(error);
-      }
       return KeyEventResult.handled;
     }
     final ctrl =
         HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
-    if (ctrl && event.logicalKey == LogicalKeyboardKey.keyA) {
-      board.select(board.page.objects.map((o) => o.id).toSet());
-      return KeyEventResult.handled;
-    }
-    if (ctrl && event.logicalKey == LogicalKeyboardKey.keyZ) {
-      _cancel();
-      if (_shift) {
-        board.redo();
-      } else {
-        board.undo();
+    final step = _shift ? 10.0 : 1.0;
+    final nudge = switch (key) {
+      LogicalKeyboardKey.arrowLeft => Offset(-step, 0),
+      LogicalKeyboardKey.arrowRight => Offset(step, 0),
+      LogicalKeyboardKey.arrowUp => Offset(0, -step),
+      LogicalKeyboardKey.arrowDown => Offset(0, step),
+      _ => null,
+    };
+    try {
+      if (nudge != null && board.selection.isNotEmpty) {
+        board.moveSelection(nudge);
+        return KeyEventResult.handled;
       }
-      return KeyEventResult.handled;
+      if (event is KeyRepeatEvent) return KeyEventResult.ignored;
+      if (key == LogicalKeyboardKey.delete ||
+          key == LogicalKeyboardKey.backspace) {
+        board.deleteSelection();
+        return KeyEventResult.handled;
+      }
+      if (!ctrl) return KeyEventResult.ignored;
+      if (key == LogicalKeyboardKey.keyA) {
+        board.select(board.page.objects.map((o) => o.id).toSet());
+      } else if (key == LogicalKeyboardKey.keyZ) {
+        _cancel();
+        _shift ? board.redo() : board.undo();
+      } else if (key == LogicalKeyboardKey.keyY) {
+        _cancel();
+        board.redo();
+      } else if (key == LogicalKeyboardKey.keyC) {
+        board.copySelection();
+      } else if (key == LogicalKeyboardKey.keyX) {
+        board.cutSelection();
+      } else if (key == LogicalKeyboardKey.keyV) {
+        board.paste();
+      } else if (key == LogicalKeyboardKey.keyD) {
+        board.duplicateSelection();
+      } else if (key == LogicalKeyboardKey.bracketRight) {
+        board.reorderSelection(_shift ? ZOrder.front : ZOrder.forward);
+      } else if (key == LogicalKeyboardKey.bracketLeft) {
+        board.reorderSelection(_shift ? ZOrder.back : ZOrder.backward);
+      } else {
+        return KeyEventResult.ignored;
+      }
+    } on StateError catch (error) {
+      widget.onError(error);
     }
-    if (ctrl && event.logicalKey == LogicalKeyboardKey.keyY) {
-      _cancel();
-      board.redo();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
+    return KeyEventResult.handled;
   }
 
   Future<void> _loadImage(BoardObject object, int maxDimension) async {
@@ -422,6 +762,15 @@ class _CanvasViewportState extends State<CanvasViewport> {
     }
   }
 
+  Map<String, List<BoardObject>> get _replacements {
+    final result = <String, List<BoardObject>>{
+      for (final o in _preview) o.id: [o],
+      ..._pieces,
+      for (final id in _erased) id: const [],
+    };
+    return result;
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -432,6 +781,14 @@ class _CanvasViewportState extends State<CanvasViewport> {
           .toList();
       final visibleIds = objects.map((o) => o.id).toSet();
       objects.addAll(board.selected.where((o) => !visibleIds.contains(o.id)));
+      for (final o in _preview) {
+        if (!visibleIds.contains(o.id) && !board.selection.contains(o.id)) {
+          final original = board.index[o.id];
+          if (original != null && board.isVisible(original)) {
+            objects.add(original);
+          }
+        }
+      }
       final imageObjects = objects
           .where((o) => o.kind == ObjectKind.image)
           .toList();
@@ -463,6 +820,16 @@ class _CanvasViewportState extends State<CanvasViewport> {
           });
         }
       }
+      final replacements = _replacements;
+      final handleObject = _handleObject;
+      final handles = handleObject == null
+          ? const <Offset>[]
+          : handlesOf(
+              replacements[handleObject.id]?.firstOrNull ?? handleObject,
+            );
+      final drawing =
+          _gestureTool == BoardTool.pen ||
+          _gestureTool == BoardTool.handwriting;
       return Focus(
         focusNode: _focus,
         onKeyEvent: _key,
@@ -496,36 +863,23 @@ class _CanvasViewportState extends State<CanvasViewport> {
                     view: view,
                     selection: board.selection,
                     images: _images.images,
-                    ink: List.of(_ink),
-                    color: widget.color,
-                    penWidth: widget.penWidth,
-                    moveDelta: _moveDelta,
-                    erased: _erased,
+                    ink: drawing ? List.of(_ink) : const [],
+                    color: widget.style.color,
+                    penWidth: widget.style.width,
+                    replacements: replacements,
+                    handles: _drag == _Drag.move ? const [] : handles,
+                    lineHandles:
+                        handleObject != null && isLineObject(handleObject),
+                    highlight: _attachTarget?.bounds,
+                    eraser: _gestureTool == BoardTool.eraser && _end != null
+                        ? _end
+                        : null,
+                    eraserRadius: _eraserRadius,
                     marquee: _marquee && _start != null && _end != null
                         ? Rect.fromPoints(_start!, _end!)
                         : null,
-                    draft:
-                        _gestureTool == BoardTool.shape &&
-                            !_panning &&
-                            _start != null &&
-                            _end != null
-                        ? BoardObject(
-                            id: 'draft',
-                            kind: ObjectKind.shape,
-                            shape: widget.shape,
-                            bounds: Rect.fromPoints(_start!, _end!),
-                            color: widget.color,
-                            width: widget.penWidth,
-                            points: [
-                              InkPoint(
-                                _start! -
-                                    Rect.fromPoints(_start!, _end!).topLeft,
-                              ),
-                              InkPoint(
-                                _end! - Rect.fromPoints(_start!, _end!).topLeft,
-                              ),
-                            ],
-                          )
+                    draft: _gestureTool == BoardTool.shape && !_panning
+                        ? _draft
                         : null,
                   ),
                 ),
@@ -538,20 +892,6 @@ class _CanvasViewportState extends State<CanvasViewport> {
   );
 }
 
-Rect _inkBounds(List<InkPoint> points) {
-  var left = points.first.position.dx;
-  var right = left;
-  var top = points.first.position.dy;
-  var bottom = top;
-  for (final point in points) {
-    left = math.min(left, point.position.dx);
-    right = math.max(right, point.position.dx);
-    top = math.min(top, point.position.dy);
-    bottom = math.max(bottom, point.position.dy);
-  }
-  return Rect.fromLTRB(left, top, right, bottom);
-}
-
 class BoardPainter extends CustomPainter {
   BoardPainter({
     required this.objects,
@@ -561,10 +901,14 @@ class BoardPainter extends CustomPainter {
     required this.ink,
     required this.color,
     required this.penWidth,
-    this.moveDelta = Offset.zero,
+    this.replacements = const {},
+    this.handles = const [],
+    this.lineHandles = false,
+    this.highlight,
+    this.eraser,
+    this.eraserRadius = 10,
     this.marquee,
     this.draft,
-    this.erased = const {},
   });
   final List<BoardObject> objects;
   final ViewTransform view;
@@ -573,10 +917,16 @@ class BoardPainter extends CustomPainter {
   final List<InkPoint> ink;
   final int color;
   final double penWidth;
-  final Offset moveDelta;
+
+  /// Live previews: each object id is painted as the given list instead.
+  final Map<String, List<BoardObject>> replacements;
+  final List<Offset> handles;
+  final bool lineHandles;
+  final Rect? highlight;
+  final Offset? eraser;
+  final double eraserRadius;
   final Rect? marquee;
   final BoardObject? draft;
-  final Set<String> erased;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -585,8 +935,9 @@ class BoardPainter extends CustomPainter {
     canvas.translate(view.translation.dx, view.translation.dy);
     canvas.scale(view.scale);
     final visible = view.visibleRect(size);
-    final step = (24 * math.pow(2, math.max(0, (1 / view.scale).log2().ceil())))
-        .toDouble();
+    final step =
+        (gridSize * math.pow(2, math.max(0, (1 / view.scale).log2().ceil())))
+            .toDouble();
     final gridPaint = Paint()..color = const Color(0xffd9deeb);
     for (
       double x = (visible.left / step).floor() * step;
@@ -601,26 +952,58 @@ class BoardPainter extends CustomPainter {
         canvas.drawCircle(Offset(x, y), 0.9 / view.scale, gridPaint);
       }
     }
+    final selectionPaint = Paint()
+      ..color = const Color(0xff6366f1)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5 / view.scale;
     for (final object in objects) {
-      if (erased.contains(object.id)) continue;
-      final translated = selection.contains(object.id)
-          ? object.translated(moveDelta)
-          : object;
-      paintObject(canvas, translated, images[object.id]);
-      if (selection.contains(object.id)) {
-        canvas.drawRect(
-          translated.bounds.inflate(5 / view.scale),
-          Paint()
-            ..color = const Color(0xff6366f1)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.5 / view.scale,
-        );
+      final painted = replacements[object.id] ?? [object];
+      for (final piece in painted) {
+        paintObject(canvas, piece, images[object.id]);
+        if (selection.contains(object.id) && !isLineObject(piece)) {
+          canvas.drawRect(piece.bounds.inflate(4 / view.scale), selectionPaint);
+        }
       }
     }
     if (ink.isNotEmpty) {
       paintInk(canvas, ink, Offset.zero, color, penWidth);
     }
     if (draft != null) paintObject(canvas, draft!, null);
+    if (highlight != null) {
+      canvas.drawRect(
+        highlight!.inflate(3 / view.scale),
+        Paint()
+          ..color = const Color(0xff22c55e)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2 / view.scale,
+      );
+    }
+    final handleFill = Paint()..color = const Color(0xffffffff);
+    for (var i = 0; i < handles.length; i++) {
+      final curveHandle = lineHandles && handles.length == 3 && i == 1;
+      final radius = 5 / view.scale;
+      canvas.drawCircle(handles[i], radius, handleFill);
+      canvas.drawCircle(
+        handles[i],
+        radius,
+        Paint()
+          ..color = curveHandle
+              ? const Color(0xfff59e0b)
+              : const Color(0xff6366f1)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5 / view.scale,
+      );
+    }
+    if (eraser != null) {
+      canvas.drawCircle(
+        eraser!,
+        eraserRadius,
+        Paint()
+          ..color = const Color(0xff94a3b8)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1 / view.scale,
+      );
+    }
     if (marquee != null) {
       canvas.drawRect(marquee!, Paint()..color = const Color(0x186366f1));
       canvas.drawRect(
@@ -663,86 +1046,142 @@ class BoardPainter extends CustomPainter {
     }
   }
 
+  static void _paintText(
+    Canvas canvas,
+    String text,
+    Rect area,
+    int color,
+    double fontSize, {
+    TextAlign align = TextAlign.left,
+    bool center = false,
+  }) {
+    if (text.isEmpty || area.width <= 0) return;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: TextStyle(color: Color(color), fontSize: fontSize),
+      ),
+      textAlign: align,
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: math.max(1, area.width));
+    final origin = center
+        ? area.center - Offset(painter.width / 2, painter.height / 2)
+        : area.topLeft;
+    painter.paint(canvas, origin);
+    painter.dispose();
+  }
+
+  static Paint _strokePaint(BoardObject object) => Paint()
+    ..color = Color(object.color)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = object.width
+    ..strokeCap = StrokeCap.round
+    ..strokeJoin = StrokeJoin.round;
+
+  static void _paintLine(Canvas canvas, BoardObject object) {
+    final polyline = linePolyline(object);
+    if (polyline.length < 2) return;
+    final trimmed = List.of(polyline);
+    void trim(int at, int toward, ArrowHead head) {
+      final inset = arrowHeadInset(head, object.width);
+      final delta = trimmed[toward] - trimmed[at];
+      if (inset <= 0 || delta.distance == 0) return;
+      trimmed[at] += delta / delta.distance * math.min(inset, delta.distance);
+    }
+
+    trim(0, 1, object.startHead);
+    trim(trimmed.length - 1, trimmed.length - 2, object.endHead);
+    final path = Path()..addPolygon(trimmed, false);
+    canvas.drawPath(
+      dashPath(path, object.dash, object.width),
+      _strokePaint(object),
+    );
+    final color = Color(object.color);
+    paintArrowHead(
+      canvas,
+      object.startHead,
+      polyline.first,
+      polyline[1],
+      object.width,
+      color,
+    );
+    paintArrowHead(
+      canvas,
+      object.endHead,
+      polyline.last,
+      polyline[polyline.length - 2],
+      object.width,
+      color,
+    );
+    if (object.text.isNotEmpty) {
+      final mid = polyline[polyline.length ~/ 2];
+      final previous = polyline[math.max(0, polyline.length ~/ 2 - 1)];
+      final anchor = polyline.length.isEven ? (mid + previous) / 2 : mid;
+      final painter = TextPainter(
+        text: TextSpan(
+          text: object.text,
+          style: TextStyle(
+            color: Color(object.textColor),
+            fontSize: object.fontSize,
+          ),
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: 240);
+      final box = Rect.fromCenter(
+        center: anchor,
+        width: painter.width + 8,
+        height: painter.height + 4,
+      );
+      canvas.drawRect(box, Paint()..color = const Color(0xfff8f9fc));
+      painter.paint(canvas, box.topLeft + const Offset(4, 2));
+      painter.dispose();
+    }
+  }
+
   static void paintObject(Canvas canvas, BoardObject object, ui.Image? image) {
     final b = object.bounds;
-    final paint = Paint()
-      ..color = Color(object.color)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = object.width
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
     switch (object.kind) {
       case ObjectKind.stroke:
         paintInk(canvas, object.points, b.topLeft, object.color, object.width);
       case ObjectKind.text:
-        final text = TextPainter(
-          text: TextSpan(
-            text: object.text,
-            style: TextStyle(
-              color: Color(object.color),
-              fontSize: object.width,
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout(maxWidth: math.max(1, b.width));
+        if (object.fillColor != null) {
+          canvas.drawRect(b, Paint()..color = Color(object.fillColor!));
+        }
         canvas.save();
         canvas.clipRect(b);
-        text.paint(canvas, b.topLeft);
+        _paintText(canvas, object.text, b, object.color, object.width);
         canvas.restore();
       case ObjectKind.shape:
       case ObjectKind.connector:
-        final shape = object.kind == ObjectKind.connector
-            ? ShapeKind.arrow
-            : object.shape;
-        switch (shape) {
-          case ShapeKind.rectangle:
-            canvas.drawRRect(
-              RRect.fromRectAndRadius(b, const Radius.circular(8)),
-              paint,
-            );
-          case ShapeKind.ellipse:
-            canvas.drawOval(b, paint);
-          case ShapeKind.triangle:
-            canvas.drawPath(
-              Path()
-                ..moveTo(b.center.dx, b.top)
-                ..lineTo(b.right, b.bottom)
-                ..lineTo(b.left, b.bottom)
-                ..close(),
-              paint,
-            );
-          case ShapeKind.diamond:
-            canvas.drawPath(
-              Path()
-                ..moveTo(b.center.dx, b.top)
-                ..lineTo(b.right, b.center.dy)
-                ..lineTo(b.center.dx, b.bottom)
-                ..lineTo(b.left, b.center.dy)
-                ..close(),
-              paint,
-            );
-          case ShapeKind.line:
-          case ShapeKind.arrow:
-            final start = object.points.isEmpty
-                ? b.topLeft
-                : b.topLeft + object.points.first.position;
-            final end = object.points.isEmpty
-                ? b.bottomRight
-                : b.topLeft + object.points.last.position;
-            canvas.drawLine(start, end, paint);
-            if (shape == ShapeKind.arrow && (end - start).distance > 0) {
-              final angle = math.atan2(end.dy - start.dy, end.dx - start.dx);
-              final length = math.min(16.0, (end - start).distance / 3);
-              for (final turn in [-0.5, 0.5]) {
-                canvas.drawLine(
-                  end,
-                  end -
-                      Offset(math.cos(angle + turn), math.sin(angle + turn)) *
-                          length,
-                  paint,
-                );
-              }
-            }
+        if (isLineObject(object)) {
+          _paintLine(canvas, object);
+          return;
+        }
+        final path = shapePath(object.shape, b);
+        if (path == null) return;
+        if (object.fillColor != null) {
+          canvas.drawPath(path, Paint()..color = Color(object.fillColor!));
+        }
+        final stroke = _strokePaint(object);
+        canvas.drawPath(dashPath(path, object.dash, object.width), stroke);
+        final detail = shapeDetailPath(object.shape, b);
+        if (detail != null) {
+          canvas.drawPath(dashPath(detail, object.dash, object.width), stroke);
+        }
+        if (object.text.isNotEmpty) {
+          canvas.save();
+          canvas.clipRect(b);
+          _paintText(
+            canvas,
+            object.text,
+            labelRect(object),
+            object.textColor,
+            object.fontSize,
+            align: TextAlign.center,
+            center: true,
+          );
+          canvas.restore();
         }
       case ObjectKind.image:
         if (image != null) {
@@ -763,7 +1202,7 @@ class BoardPainter extends CustomPainter {
       case ObjectKind.group:
       case ObjectKind.audio:
       case ObjectKind.aiResult:
-        canvas.drawRect(b, paint);
+        canvas.drawRect(b, _strokePaint(object));
     }
   }
 

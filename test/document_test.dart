@@ -8,6 +8,8 @@ import 'package:ideaboard/ai_service.dart';
 import 'package:ideaboard/board_controller.dart';
 import 'package:ideaboard/canvas_viewport.dart';
 import 'package:ideaboard/document.dart';
+import 'package:ideaboard/handwriting.dart';
+import 'package:ideaboard/shape_geometry.dart';
 import 'package:ideaboard/storage.dart';
 
 BoardObject rectangle(
@@ -396,6 +398,154 @@ void main() {
       '${directory.path}${Platform.pathSeparator}quarantine',
     ).list().toList();
     expect(kept, hasLength(1));
+  });
+
+  test('New vector style fields round-trip; legacy arrows keep a head', () {
+    final line = BoardObject(
+      id: 'l1',
+      kind: ObjectKind.shape,
+      shape: ShapeKind.curve,
+      bounds: const Rect.fromLTWH(0, 0, 100, 50),
+      points: const [
+        InkPoint(Offset(0, 50)),
+        InkPoint(Offset(50, 0)),
+        InkPoint(Offset(100, 50)),
+      ],
+      fillColor: 0x80ff0000,
+      textColor: 0xff112233,
+      fontSize: 24,
+      dash: LineDash.dashDot,
+      startHead: ArrowHead.circle,
+      endHead: ArrowHead.diamond,
+    );
+    final decoded = BoardObject.fromJson(
+      jsonDecode(jsonEncode(line.toJson())) as Map<String, dynamic>,
+    );
+    expect(decoded.fillColor, 0x80ff0000);
+    expect(decoded.textColor, 0xff112233);
+    expect(decoded.fontSize, 24);
+    expect(decoded.dash, LineDash.dashDot);
+    expect(decoded.startHead, ArrowHead.circle);
+    expect(decoded.endHead, ArrowHead.diamond);
+    final legacy =
+        BoardObject(
+            id: 'a1',
+            kind: ObjectKind.shape,
+            shape: ShapeKind.arrow,
+            bounds: const Rect.fromLTWH(0, 0, 10, 10),
+            points: const [InkPoint(Offset.zero), InkPoint(Offset(10, 10))],
+          ).toJson()
+          ..remove('endHead')
+          ..remove('startHead')
+          ..remove('dash');
+    final old = BoardObject.fromJson(legacy);
+    expect(old.endHead, ArrowHead.arrow);
+    expect(old.dash, LineDash.solid);
+  });
+
+  test('Connectors follow moved shapes and detach when the target is gone', () {
+    final board = BoardController(BoardDocument.empty());
+    addTearDown(board.dispose);
+    BoardObject box(String id, double x) => BoardObject(
+      id: id,
+      kind: ObjectKind.shape,
+      bounds: Rect.fromLTWH(x, 0, 100, 100),
+    );
+    final line = withLinePoints(
+      BoardObject(
+        id: 'line',
+        kind: ObjectKind.shape,
+        shape: ShapeKind.line,
+        bounds: Rect.zero,
+        endHead: ArrowHead.triangle,
+        startId: 'a',
+        endId: 'b',
+      ),
+      const [Offset(100, 50), Offset(300, 50)],
+    );
+    board.addObjects([box('a', 0), box('b', 300), line]);
+    board.select({'b'});
+    board.moveSelection(const Offset(100, 0));
+    var moved = board.index['line']!;
+    expect(lineControlPoints(moved).last.dx, closeTo(400, 0.5));
+    expect(lineControlPoints(moved).first.dx, closeTo(100, 0.5));
+    board.undo();
+    expect(lineControlPoints(board.index['line']!).last.dx, closeTo(300, 0.5));
+    board.select({'b'});
+    board.deleteSelection();
+    moved = board.index['line']!;
+    expect(moved.endId, isNull);
+    expect(moved.startId, 'a');
+  });
+
+  test('Z-order, duplicate and align edit the selection atomically', () {
+    final board = BoardController(BoardDocument.empty());
+    addTearDown(board.dispose);
+    board.addObjects([
+      for (final (i, x) in [(1, 0.0), (2, 50.0), (3, 120.0)])
+        BoardObject(
+          id: 's$i',
+          kind: ObjectKind.shape,
+          bounds: Rect.fromLTWH(x, i * 10.0, 20 + i * 10.0, 20),
+        ),
+    ]);
+    board.select({'s1'});
+    board.reorderSelection(ZOrder.front);
+    expect(board.page.objects.last.id, 's1');
+    board.reorderSelection(ZOrder.back);
+    expect(board.page.objects.first.id, 's1');
+    board.select({'s1', 's2', 's3'});
+    board.alignSelection(AlignMode.left);
+    expect(board.page.objects.map((o) => o.bounds.left).toSet(), {0.0});
+    board.undo();
+    expect(board.index['s3']!.bounds.left, 120);
+    board.select({'s2'});
+    board.duplicateSelection();
+    expect(board.page.objects, hasLength(4));
+    final copy = board.selected.single;
+    expect(copy.id, isNot('s2'));
+    expect(
+      copy.bounds.topLeft,
+      board.index['s2']!.bounds.topLeft + const Offset(24, 24),
+    );
+  });
+
+  test('Eraser splits strokes into separate pieces', () {
+    final stroke = strokeFromWorld(
+      BoardObject(id: 't', kind: ObjectKind.stroke, bounds: Rect.zero),
+      [for (var x = 0; x <= 100; x += 10) InkPoint(Offset(x.toDouble(), 0))],
+      'stroke',
+    );
+    expect(
+      eraseStroke(stroke, const Offset(50, 100), const Offset(50, 90), 5),
+      isNull,
+    );
+    final pieces = eraseStroke(
+      stroke,
+      const Offset(50, -20),
+      const Offset(50, 20),
+      5,
+    )!;
+    expect(pieces, hasLength(2));
+    expect(pieces.map((p) => p.id).toSet(), hasLength(2));
+    expect(pieces.first.bounds.right, lessThan(50));
+    expect(pieces.last.bounds.left, greaterThan(50));
+    expect(
+      eraseStroke(stroke, const Offset(-10, 0), const Offset(110, 0), 5),
+      isEmpty,
+    );
+  });
+
+  test('Handwriting segments are combined into ranked candidates', () {
+    expect(
+      combineSegments([
+        ['会議', '会儀'],
+        ['AI'],
+        ['plan', 'p1an'],
+      ]),
+      ['会議AI plan', '会儀AI plan', '会議AI p1an'],
+    );
+    expect(combineSegments([[], []]), isEmpty);
   });
 }
 

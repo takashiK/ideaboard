@@ -39,6 +39,7 @@ dependencies:
   cupertino_icons: ^1.0.8
   window_manager: ^0.5.1
   win32: ^5.15.0
+  google_mlkit_digital_ink_recognition: ^1.0.3
 
 dev_dependencies:
   flutter_test:

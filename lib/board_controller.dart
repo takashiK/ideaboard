@@ -3,6 +3,11 @@ import 'dart:ui';
 import 'package:flutter/foundation.dart';
 
 import 'document.dart';
+import 'shape_geometry.dart';
+
+enum ZOrder { front, back, forward, backward }
+
+enum AlignMode { left, center, right, top, middle, bottom }
 
 class BoardController extends ChangeNotifier {
   BoardController(BoardDocument document)
@@ -72,7 +77,9 @@ class BoardController extends ChangeNotifier {
     commit(_document.copyWith(name: name.trim()));
   }
 
-  void addObjects(List<BoardObject> objects) {
+  /// Adds [objects]. Freehand ink passes `select: false` so drawing is not
+  /// interrupted by a selection frame.
+  void addObjects(List<BoardObject> objects, {bool select = true}) {
     if (objects.isEmpty) return;
     final existingIds = {
       for (final p in document.pages) ...p.objects.map((o) => o.id),
@@ -90,39 +97,153 @@ class BoardController extends ChangeNotifier {
     }
     final ids = {...page.objects.map((o) => o.id), ...objects.map((o) => o.id)};
     if (objects.any(
-      (o) => ![...o.sourceIds, ...o.childIds].every(ids.contains),
+      (o) =>
+          ![...o.sourceIds, ...o.childIds].every(ids.contains) ||
+          [
+            o.startId,
+            o.endId,
+          ].any((id) => id != null && (id == o.id || !ids.contains(id))),
     )) {
       throw StateError('Missing object references');
     }
-    commit(withPage(page.copyWith(objects: [...page.objects, ...objects])));
-    select(objects.map((o) => o.id).toSet());
+    _commitObjects([...page.objects, ...objects], objects.map((o) => o.id));
+    if (select) this.select(objects.map((o) => o.id).toSet());
   }
 
   void replaceObjects(List<BoardObject> objects) {
     if (objects.isEmpty) return;
     final replacements = {for (final o in objects) o.id: o};
+    final ids = page.objects.map((o) => o.id).toSet();
     for (final object in objects) {
       final old = index[object.id];
       if (old == null || !isEditable(old) || !isEditable(object)) {
         throw StateError('Cannot edit missing or locked objects');
+      }
+      if ([
+        object.startId,
+        object.endId,
+      ].any((id) => id != null && (id == object.id || !ids.contains(id)))) {
+        throw StateError('Missing object references');
       }
       BoardObject.fromJson(
         object.toJson(),
         validateData: old.data != object.data,
       );
     }
-    commit(
-      withPage(
-        page.copyWith(
-          objects: page.objects.map((o) => replacements[o.id] ?? o).toList(),
-        ),
-      ),
+    _commitObjects(
+      page.objects.map((o) => replacements[o.id] ?? o).toList(),
+      replacements.keys,
     );
+  }
+
+  /// Commits [objects] as the page content after re-gluing every connector
+  /// attached to (or being) one of [changed]. Connector geometry is derived
+  /// data, so it is updated even on locked layers.
+  void _commitObjects(List<BoardObject> objects, Iterable<String> changed) {
+    commit(withPage(page.copyWith(objects: _withConnectors(objects, changed))));
+  }
+
+  List<BoardObject> _withConnectors(
+    List<BoardObject> objects,
+    Iterable<String> changed,
+  ) {
+    final changedIds = changed.toSet();
+    final byId = {for (final o in objects) o.id: o};
+    return [
+      for (final o in objects)
+        (o.startId != null || o.endId != null) &&
+                (changedIds.contains(o.id) ||
+                    changedIds.contains(o.startId) ||
+                    changedIds.contains(o.endId))
+            ? resolveConnector(o, (id) => byId[id])
+            : o,
+    ];
+  }
+
+  /// [objects] plus every connector re-glued to them (for live previews).
+  List<BoardObject> withConnectors(List<BoardObject> objects) {
+    final replaced = {for (final o in objects) o.id: o};
+    final changed = replaced.keys.toSet();
+    final result = <BoardObject>[...objects];
+    BoardObject? lookup(String id) => replaced[id] ?? index[id];
+    for (final o in page.objects) {
+      if (replaced.containsKey(o.id)) {
+        if (o.startId != null || o.endId != null) {
+          result[result.indexWhere((r) => r.id == o.id)] = resolveConnector(
+            replaced[o.id]!,
+            lookup,
+          );
+        }
+      } else if (changed.contains(o.startId) || changed.contains(o.endId)) {
+        result.add(resolveConnector(o, lookup));
+      }
+    }
+    return result;
+  }
+
+  /// Selected objects moved by [delta]. A selected line whose glued target
+  /// stays behind is detached from it (as in PowerPoint).
+  List<BoardObject> movedSelection(Offset delta) => [
+    for (final o in selected)
+      o
+          .translated(delta)
+          .copyWith(
+            startId: selection.contains(o.startId) ? o.startId : null,
+            endId: selection.contains(o.endId) ? o.endId : null,
+          ),
+  ];
+
+  void moveSelection(Offset delta) {
+    if (selection.isEmpty || delta == Offset.zero) return;
+    replaceObjects(movedSelection(delta));
+  }
+
+  /// Atomically replaces each key object by its pieces (possibly none) at the
+  /// same z-position. Used by the partial eraser.
+  void splitObjects(Map<String, List<BoardObject>> pieces) {
+    if (pieces.isEmpty) return;
+    for (final entry in pieces.entries) {
+      final old = index[entry.key];
+      if (old == null || !isEditable(old)) {
+        throw StateError('Cannot edit missing or locked objects');
+      }
+      for (final piece in entry.value) {
+        if (piece.layerId != old.layerId || index[piece.id] != null) {
+          throw StateError('Invalid split result');
+        }
+        BoardObject.fromJson(piece.toJson());
+      }
+    }
+    if (page.objects.any(
+      (o) =>
+          !pieces.containsKey(o.id) &&
+          [...o.sourceIds, ...o.childIds].any(pieces.containsKey),
+    )) {
+      throw StateError('他のオブジェクトが参照しているため部分消去できません。');
+    }
+    final next = <BoardObject>[];
+    for (final o in page.objects) {
+      final replacement = pieces[o.id];
+      if (replacement == null) {
+        next.add(o);
+      } else {
+        next.addAll(replacement);
+      }
+    }
+    _commitObjects(next, pieces.keys);
+    selection.removeWhere(pieces.containsKey);
+    notifyListeners();
   }
 
   void deleteSelection() {
     if (selection.isEmpty) return;
     final removed = Set<String>.of(selection);
+    // Hidden handwriting originals go away with the text recognised from them.
+    for (final o in selected) {
+      for (final id in o.sourceIds) {
+        if (index[id]?.layerId == handwritingLayerId) removed.add(id);
+      }
+    }
     // Referenced raw inputs are preserved until their semantic result is removed.
     if (page.objects.any(
       (o) =>
@@ -131,15 +252,242 @@ class BoardController extends ChangeNotifier {
     )) {
       throw StateError('他のオブジェクトが参照しています。関連する結果も選択してください。');
     }
-    commit(
-      withPage(
-        page.copyWith(
-          objects: page.objects.where((o) => !removed.contains(o.id)).toList(),
-        ),
-      ),
+    _commitObjects(
+      page.objects.where((o) => !removed.contains(o.id)).toList(),
+      removed,
     );
     selection.clear();
     notifyListeners();
+  }
+
+  void reorderSelection(ZOrder order) {
+    if (selection.isEmpty) return;
+    final objects = List.of(page.objects);
+    bool picked(BoardObject o) => selection.contains(o.id);
+    switch (order) {
+      case ZOrder.front:
+        objects
+          ..removeWhere(picked)
+          ..addAll(page.objects.where(picked));
+      case ZOrder.back:
+        objects
+          ..removeWhere(picked)
+          ..insertAll(0, page.objects.where(picked));
+      case ZOrder.forward:
+        for (var i = objects.length - 2; i >= 0; i--) {
+          if (picked(objects[i]) && !picked(objects[i + 1])) {
+            final o = objects.removeAt(i);
+            objects.insert(i + 1, o);
+          }
+        }
+      case ZOrder.backward:
+        for (var i = 1; i < objects.length; i++) {
+          if (picked(objects[i]) && !picked(objects[i - 1])) {
+            final o = objects.removeAt(i);
+            objects.insert(i - 1, o);
+          }
+        }
+    }
+    if (List.generate(objects.length, (i) => objects[i].id).join('\n') ==
+        page.objects.map((o) => o.id).join('\n')) {
+      return;
+    }
+    commit(withPage(page.copyWith(objects: objects)));
+  }
+
+  /// Internal clipboard (copy / cut / paste / duplicate).
+  List<BoardObject> clipboard = const [];
+
+  void copySelection() {
+    if (selection.isNotEmpty) clipboard = selected;
+  }
+
+  void cutSelection() {
+    if (selection.isEmpty) return;
+    final copied = selected;
+    deleteSelection();
+    clipboard = copied;
+  }
+
+  void paste({Offset offset = const Offset(24, 24)}) {
+    if (clipboard.isEmpty) return;
+    final pasted = cloneObjects(clipboard, offset);
+    addObjects(pasted);
+    clipboard = [for (final o in clipboard) o.translated(offset)];
+  }
+
+  void duplicateSelection() {
+    if (selection.isEmpty) return;
+    addObjects(cloneObjects(selected, const Offset(24, 24)));
+  }
+
+  /// Copies [objects] with fresh IDs. References inside the set are remapped;
+  /// references outside it are kept only when the target still exists.
+  List<BoardObject> cloneObjects(List<BoardObject> objects, Offset offset) {
+    final layer = activeLayerId;
+    final ids = {for (final o in objects) o.id: newId()};
+    String? remap(String? id) =>
+        id == null ? null : ids[id] ?? (index[id] != null ? id : null);
+    return [
+      for (final o in objects)
+        o
+            .withId(
+              ids[o.id]!,
+              startId: remap(o.startId),
+              endId: remap(o.endId),
+            )
+            .copyWith(
+              bounds: o.bounds.shift(offset),
+              layerId: _layers[o.layerId] != null && isEditable(o)
+                  ? o.layerId
+                  : layer,
+              sourceIds: [
+                for (final id in o.sourceIds)
+                  if (ids[id] != null) ids[id]!,
+              ],
+              childIds: [
+                for (final id in o.childIds)
+                  if (ids[id] != null) ids[id]!,
+              ],
+            ),
+    ];
+  }
+
+  void alignSelection(AlignMode mode) {
+    final objects = selected;
+    if (objects.length < 2) return;
+    final area = objects
+        .map((o) => o.bounds)
+        .reduce((a, b) => a.expandToInclude(b));
+    replaceObjects([
+      for (final o in objects)
+        o.translated(switch (mode) {
+          AlignMode.left => Offset(area.left - o.bounds.left, 0),
+          AlignMode.center => Offset(area.center.dx - o.bounds.center.dx, 0),
+          AlignMode.right => Offset(area.right - o.bounds.right, 0),
+          AlignMode.top => Offset(0, area.top - o.bounds.top),
+          AlignMode.middle => Offset(0, area.center.dy - o.bounds.center.dy),
+          AlignMode.bottom => Offset(0, area.bottom - o.bounds.bottom),
+        }),
+    ]);
+  }
+
+  /// Equalises the gaps between three or more selected objects.
+  void distributeSelection({required bool horizontal}) {
+    final objects = selected
+      ..sort(
+        (a, b) => horizontal
+            ? a.bounds.left.compareTo(b.bounds.left)
+            : a.bounds.top.compareTo(b.bounds.top),
+      );
+    if (objects.length < 3) return;
+    double start(Rect r) => horizontal ? r.left : r.top;
+    double size(Rect r) => horizontal ? r.width : r.height;
+    final first = objects.first.bounds;
+    final last = objects.last.bounds;
+    final total = objects.fold<double>(0, (s, o) => s + size(o.bounds));
+    final gap =
+        (start(last) + size(last) - start(first) - total) /
+        (objects.length - 1);
+    var cursor = start(first);
+    final moved = <BoardObject>[];
+    for (final o in objects) {
+      final delta = cursor - start(o.bounds);
+      moved.add(o.translated(horizontal ? Offset(delta, 0) : Offset(0, delta)));
+      cursor += size(o.bounds) + gap;
+    }
+    replaceObjects(moved);
+  }
+
+  static const handwritingLayerId = 'handwriting-source';
+
+  /// Replaces handwritten [strokeIds] by [text]. The ink is kept as the
+  /// recognition source on a hidden, locked layer so it can be restored.
+  void convertHandwriting(List<String> strokeIds, BoardObject text) {
+    if (strokeIds.isEmpty) throw StateError('変換する手書きがありません。');
+    final strokes = <String>{};
+    for (final id in strokeIds) {
+      final object = index[id];
+      if (object == null ||
+          object.kind != ObjectKind.stroke ||
+          !isEditable(object)) {
+        throw StateError('変換できない手書きが含まれています。');
+      }
+      strokes.add(id);
+    }
+    if (page.objects.any(
+      (o) => [
+        ...o.sourceIds,
+        ...o.childIds,
+        o.startId,
+        o.endId,
+      ].any(strokes.contains),
+    )) {
+      throw StateError('他のオブジェクトが参照している手書きは変換できません。');
+    }
+    final textLayer = text.layerId;
+    if (_layers[textLayer] == null || !isEditable(text)) {
+      throw StateError('Cannot add text to a locked layer');
+    }
+    final result = text.copyWith(sourceIds: strokes.toList());
+    BoardObject.fromJson(result.toJson());
+    if (index[result.id] != null) throw StateError('Duplicate object IDs');
+    final layers = page.layers.any((l) => l.id == handwritingLayerId)
+        ? page.layers
+        : [
+            const BoardLayer(
+              handwritingLayerId,
+              '手書き原本（非表示）',
+              visible: false,
+              locked: true,
+            ),
+            ...page.layers,
+          ];
+    commit(
+      withPage(
+        page.copyWith(
+          layers: layers,
+          objects: [
+            for (final o in page.objects)
+              strokes.contains(o.id)
+                  ? o.copyWith(layerId: handwritingLayerId)
+                  : o,
+            result,
+          ],
+        ),
+      ),
+    );
+    select({result.id});
+  }
+
+  /// Undoes a handwriting conversion: the original ink returns to the text's
+  /// layer and the text is removed.
+  void restoreHandwriting(String textId) {
+    final text = index[textId];
+    if (text == null || !isEditable(text)) {
+      throw StateError('Cannot edit missing or locked objects');
+    }
+    final sources = text.sourceIds
+        .where((id) => index[id]?.layerId == handwritingLayerId)
+        .toSet();
+    if (sources.isEmpty) throw StateError('手書きの原本が見つかりません。');
+    if (page.objects.any(
+      (o) => o.id != textId && o.sourceIds.any(sources.contains),
+    )) {
+      throw StateError('他のオブジェクトも同じ手書きを参照しています。');
+    }
+    commit(
+      withPage(
+        page.copyWith(
+          objects: [
+            for (final o in page.objects)
+              if (o.id != textId)
+                sources.contains(o.id) ? o.copyWith(layerId: text.layerId) : o,
+          ],
+        ),
+      ),
+    );
+    select(sources);
   }
 
   void select(Set<String> ids) {

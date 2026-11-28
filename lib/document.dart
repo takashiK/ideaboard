@@ -13,7 +13,40 @@ enum ObjectKind {
   aiResult,
 }
 
-enum ShapeKind { rectangle, ellipse, triangle, diamond, line, arrow }
+/// Shape kinds. Values are persisted by name, so new kinds are only appended.
+/// `arrow` is kept for older documents (a straight line with an end arrow).
+enum ShapeKind {
+  rectangle,
+  ellipse,
+  triangle,
+  diamond,
+  line,
+  arrow,
+  roundedRectangle,
+  rightTriangle,
+  parallelogram,
+  trapezoid,
+  pentagon,
+  hexagon,
+  octagon,
+  star,
+  plus,
+  cloud,
+  callout,
+  cylinder,
+  document,
+  terminator,
+  predefinedProcess,
+  manualInput,
+  curve,
+  elbow,
+}
+
+enum LineDash { solid, dashed, dotted, dashDot, longDash }
+
+enum ArrowHead { none, arrow, triangle, circle, diamond }
+
+const _keep = Object();
 
 String newId() {
   final random = math.Random.secure();
@@ -51,6 +84,9 @@ T _enum<T extends Enum>(List<T> values, Object? name) {
   }
   throw FormatException('Unknown value: $name');
 }
+
+bool _isColor(Object? value) =>
+    value is int && value >= 0 && value <= 0xffffffff;
 
 class InkPoint {
   const InkPoint(
@@ -105,9 +141,23 @@ class BoardObject {
     this.data,
     List<String> sourceIds = const [],
     List<String> childIds = const [],
+    this.fillColor,
+    this.textColor = 0xff27334d,
+    this.fontSize = 16,
+    this.dash = LineDash.solid,
+    this.startHead = ArrowHead.none,
+    ArrowHead? endHead,
+    this.startId,
+    this.endId,
   }) : points = List.unmodifiable(points),
        sourceIds = List.unmodifiable(sourceIds),
-       childIds = List.unmodifiable(childIds);
+       childIds = List.unmodifiable(childIds),
+       endHead = endHead ?? _defaultEndHead(kind, shape);
+
+  static ArrowHead _defaultEndHead(ObjectKind kind, ShapeKind shape) =>
+      kind == ObjectKind.connector || shape == ShapeKind.arrow
+      ? ArrowHead.arrow
+      : ArrowHead.none;
 
   final String id;
   final ObjectKind kind;
@@ -123,12 +173,38 @@ class BoardObject {
   final List<String> sourceIds;
   final List<String> childIds;
 
+  /// Fill colour (ARGB) of closed shapes and text boxes; null means no fill.
+  final int? fillColor;
+
+  /// Label colour and size of shapes. Text objects use [color] / [width].
+  final int textColor;
+  final double fontSize;
+  final LineDash dash;
+  final ArrowHead startHead;
+  final ArrowHead endHead;
+
+  /// Objects the start / end of a line is glued to (connectors).
+  final String? startId;
+  final String? endId;
+
   BoardObject copyWith({
     Rect? bounds,
     String? text,
     int? color,
     double? width,
     String? layerId,
+    ShapeKind? shape,
+    List<InkPoint>? points,
+    List<String>? sourceIds,
+    List<String>? childIds,
+    Object? fillColor = _keep,
+    int? textColor,
+    double? fontSize,
+    LineDash? dash,
+    ArrowHead? startHead,
+    ArrowHead? endHead,
+    Object? startId = _keep,
+    Object? endId = _keep,
   }) => BoardObject(
     id: id,
     kind: kind,
@@ -137,12 +213,45 @@ class BoardObject {
     color: color ?? this.color,
     width: width ?? this.width,
     text: text ?? this.text,
-    shape: shape,
-    points: points,
+    shape: shape ?? this.shape,
+    points: points ?? this.points,
     data: data,
-    sourceIds: sourceIds,
-    childIds: childIds,
+    sourceIds: sourceIds ?? this.sourceIds,
+    childIds: childIds ?? this.childIds,
+    fillColor: identical(fillColor, _keep) ? this.fillColor : fillColor as int?,
+    textColor: textColor ?? this.textColor,
+    fontSize: fontSize ?? this.fontSize,
+    dash: dash ?? this.dash,
+    startHead: startHead ?? this.startHead,
+    endHead: endHead ?? this.endHead,
+    startId: identical(startId, _keep) ? this.startId : startId as String?,
+    endId: identical(endId, _keep) ? this.endId : endId as String?,
   );
+
+  /// Copy with a new identity (used by duplicate / paste / split).
+  BoardObject withId(String newId, {String? startId, String? endId}) =>
+      BoardObject(
+        id: newId,
+        kind: kind,
+        bounds: bounds,
+        layerId: layerId,
+        color: color,
+        width: width,
+        text: text,
+        shape: shape,
+        points: points,
+        data: data,
+        sourceIds: sourceIds,
+        childIds: childIds,
+        fillColor: fillColor,
+        textColor: textColor,
+        fontSize: fontSize,
+        dash: dash,
+        startHead: startHead,
+        endHead: endHead,
+        startId: startId,
+        endId: endId,
+      );
 
   BoardObject translated(Offset delta) => copyWith(bounds: bounds.shift(delta));
 
@@ -162,6 +271,14 @@ class BoardObject {
     'data': data,
     'sources': sourceIds,
     'children': childIds,
+    'fill': fillColor,
+    'textColor': textColor,
+    'fontSize': fontSize,
+    'dash': dash.name,
+    'startHead': startHead.name,
+    'endHead': endHead.name,
+    'startId': startId,
+    'endId': endId,
   };
 
   /// [validateData] can be disabled when the media payload is known to be
@@ -174,30 +291,53 @@ class BoardObject {
     final h = _number(json['h']);
     final width = _number(json['width']);
     final color = json['color'];
-    if (w < 0 ||
-        h < 0 ||
-        width <= 0 ||
-        width > 100 ||
-        color is! int ||
-        color < 0 ||
-        color > 0xffffffff) {
+    if (w < 0 || h < 0 || width <= 0 || width > 100 || !_isColor(color)) {
       throw const FormatException('Invalid object dimensions or style');
     }
+    // Style fields were added later; absent keys fall back to defaults.
+    final fill = json['fill'];
+    final textColor = json['textColor'] ?? 0xff27334d;
+    final fontSize = json.containsKey('fontSize')
+        ? _number(json['fontSize'])
+        : 16.0;
+    if ((fill != null && !_isColor(fill)) ||
+        !_isColor(textColor) ||
+        fontSize < 1 ||
+        fontSize > 400) {
+      throw const FormatException('Invalid fill, text colour or font size');
+    }
+    String? optionalId(Object? value) => value == null ? null : _string(value);
+    final kind = _enum(ObjectKind.values, json['kind']);
+    final shape = _enum(ShapeKind.values, json['shape']);
     final object = BoardObject(
       id: _string(json['id']),
-      kind: _enum(ObjectKind.values, json['kind']),
+      kind: kind,
       bounds: Rect.fromLTWH(_number(json['x']), _number(json['y']), w, h),
       layerId: _string(json['layer']),
-      color: color,
+      color: color as int,
       width: width,
       text: _string(json['text']),
-      shape: _enum(ShapeKind.values, json['shape']),
+      shape: shape,
       points: _list(json['points'])
           .map((p) => InkPoint.fromJson(_map(p)))
           .toList(),
       data: json['data'] == null ? null : _string(json['data']),
       sourceIds: _list(json['sources']).map(_string).toList(),
       childIds: _list(json['children']).map(_string).toList(),
+      fillColor: fill as int?,
+      textColor: textColor as int,
+      fontSize: fontSize,
+      dash: json.containsKey('dash')
+          ? _enum(LineDash.values, json['dash'])
+          : LineDash.solid,
+      startHead: json.containsKey('startHead')
+          ? _enum(ArrowHead.values, json['startHead'])
+          : ArrowHead.none,
+      endHead: json.containsKey('endHead')
+          ? _enum(ArrowHead.values, json['endHead'])
+          : null,
+      startId: optionalId(json['startId']),
+      endId: optionalId(json['endId']),
     );
     if (object.id.isEmpty ||
         (object.kind == ObjectKind.stroke && object.points.isEmpty)) {
@@ -375,6 +515,12 @@ class BoardDocument {
             object.childIds.contains(object.id)) {
           throw const FormatException('Invalid object references');
         }
+        for (final target in [object.startId, object.endId]) {
+          if (target != null &&
+              (target == object.id || !objectIds.contains(target))) {
+            throw const FormatException('Invalid connector attachment');
+          }
+        }
       }
     }
     return BoardDocument(
@@ -448,59 +594,4 @@ class SpatialIndex {
       ..sort((a, b) => _order[a]!.compareTo(_order[b]!));
     return ids.map((id) => _objects[id]!).toList();
   }
-}
-
-double distanceToSegment(Offset point, Offset start, Offset end) {
-  final delta = end - start;
-  final length = delta.distanceSquared;
-  if (length == 0) return (point - start).distance;
-  final t =
-      (((point - start).dx * delta.dx + (point - start).dy * delta.dy) / length)
-          .clamp(0.0, 1.0);
-  return (point - (start + delta * t)).distance;
-}
-
-bool hitTestObject(BoardObject object, Offset point, double tolerance) {
-  if (!object.bounds.inflate(tolerance + object.width).contains(point)) {
-    return false;
-  }
-  final b = object.bounds;
-  if (object.kind == ObjectKind.stroke) {
-    if (object.points.length == 1) {
-      return (point - (b.topLeft + object.points.first.position)).distance <
-          tolerance + object.width;
-    }
-    for (var i = 1; i < object.points.length; i++) {
-      if (distanceToSegment(
-            point,
-            b.topLeft + object.points[i - 1].position,
-            b.topLeft + object.points[i].position,
-          ) <=
-          tolerance + object.width) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (object.kind == ObjectKind.connector ||
-      (object.kind == ObjectKind.shape &&
-          (object.shape == ShapeKind.line ||
-              object.shape == ShapeKind.arrow))) {
-    final start = object.points.isEmpty
-        ? b.topLeft
-        : b.topLeft + object.points.first.position;
-    final end = object.points.isEmpty
-        ? b.bottomRight
-        : b.topLeft + object.points.last.position;
-    return distanceToSegment(point, start, end) <= tolerance + object.width;
-  }
-  if (object.kind == ObjectKind.shape && object.shape == ShapeKind.ellipse) {
-    final rx = b.width / 2 + tolerance;
-    final ry = b.height / 2 + tolerance;
-    if (rx == 0 || ry == 0) return false;
-    return math.pow((point.dx - b.center.dx) / rx, 2) +
-            math.pow((point.dy - b.center.dy) / ry, 2) <=
-        1;
-  }
-  return true;
 }
