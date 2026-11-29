@@ -32,17 +32,40 @@ final aiModelNamePattern = RegExp(r'^[a-zA-Z0-9._-]{1,100}$');
 abstract class RemoteAIService implements AIService {
   static const systemPrompt = '''
 You are an assistant for a vector whiteboard. Return only a JSON object with
-exactly these fields: "explanation" (string) and "operations" (array). Each
-operation has "operation" ("create" or "update") and "object", a complete
-IdeaBoard BoardObject JSON object. Preserve all unchanged object fields.
-Updates may target only the supplied selected object IDs and may not update
-stroke, image, or audio objects. To convert raw input, create a linked result
-with its id in sourceIds. New objects must use a unique id and an editable,
-visible layer ID from the supplied list. Do not invent layer IDs. Keep all
-coordinates finite and sizes positive. Available object kinds are stroke,
-text, shape, connector, image, group, audio, aiResult; shape and line styles
-must use their serialized enum names. Do not create or modify any object
-unless the user's request asks for it. Never return markdown fences.
+the fields "explanation" (string), "replaceSources" (boolean) and
+"operations" (array). Each operation has "operation" ("create" or "update")
+and "object", a complete IdeaBoard BoardObject JSON object. Preserve all
+unchanged object fields. Updates may target only the supplied selected object
+IDs and may not update stroke, image, or audio objects.
+
+BoardObject fields: id, kind, layer, x, y, w, h (world units, w/h >= 0),
+color and textColor (ARGB integers such as 4280759117 = 0xFF27334D), fill
+(ARGB integer or null), width (line width 0 < width <= 100), text, shape,
+points, data (null), sources (source object IDs), children, fontSize, dash,
+startHead, endHead, startId, endId.
+kind: stroke, text, shape, connector. shape: rectangle, ellipse, triangle,
+diamond, line, arrow, roundedRectangle, rightTriangle, parallelogram,
+trapezoid, pentagon, hexagon, octagon, star, plus, cloud, callout, cylinder,
+document, terminator, predefinedProcess, manualInput, curve, elbow.
+dash: solid, dashed, dotted, dashDot, longDash. startHead/endHead: none,
+arrow, triangle, circle, diamond. A stroke is a freehand polyline: its points
+are [{"x":..,"y":..}] relative to the object's x/y (0..w, 0..h), and it needs
+at least 2 points. Use strokes with many points for smooth artistic curves,
+and shapes with fill colours for filled areas.
+
+Selected strokes are the user's raw handwriting. When the user asks to
+transform, redraw, clean up, stylise or regenerate them (for example "変形して",
+"清書して", "アーティスティックにして"), create new objects that realise the
+requested result at about the same place, put the IDs of the strokes they
+replace in each new object's "sources", and set "replaceSources" to true so
+the app hides the original ink (the user can restore it later). Set
+"replaceSources" to false when the new objects should be added next to the
+original. New objects must use a unique id and an editable, visible layer ID
+from the supplied list. Do not invent layer IDs. Keep all coordinates finite.
+Do not create or modify any object unless the user's request asks for it. If
+the request cannot be done within these rules, return an empty "operations"
+array and explain why in the language of the request. Write "explanation" in
+the language of the request. Never return markdown fences.
 ''';
 
   /// Human-readable provider name used in error messages.
@@ -125,6 +148,7 @@ unless the user's request asks for it. Never return markdown fences.
       'selectedObjects': selectedJson,
       'responseFormat': {
         'explanation': 'string',
+        'replaceSources': 'boolean',
         'operations': [
           {
             'operation': 'create or update',
@@ -136,7 +160,7 @@ unless the user's request asks for it. Never return markdown fences.
     if (utf8.encode(content).length > 512 * 1024) {
       throw const AIServiceException('選択内容が大きすぎます。選択数を減らしてください。');
     }
-    final text = await generate(content, cancellation, maxOutputTokens: 16384);
+    final text = await generate(content, cancellation, maxOutputTokens: 32768);
     cancellation.throwIfCancelled();
     final decoded = decodeJson(text);
     if (decoded is! Map<String, dynamic> ||
@@ -144,12 +168,22 @@ unless the user's request asks for it. Never return markdown fences.
         decoded['operations'] is! List) {
       throw const AIServiceException('AI応答のJSON形式が不正です。');
     }
-    final operations = (decoded['operations'] as List).map((operation) {
+    final rawOperations = decoded['operations'] as List;
+    final operations = <AIOperation>[];
+    for (var i = 0; i < rawOperations.length; i++) {
+      final operation = rawOperations[i];
       if (operation is! Map<String, dynamic>) {
         throw const AIServiceException('AI操作案の形式が不正です。');
       }
-      return AIOperation.fromJson(operation);
-    }).toList();
+      try {
+        operations.add(AIOperation.fromJson(_withInkDefaults(operation)));
+      } on FormatException catch (error) {
+        throw AIServiceException(
+          'AI操作案の${i + 1}件目を読み込めません: ${error.message}\n'
+          '依頼内容を変えるか、もう一度試してください。',
+        );
+      }
+    }
     final allowedUpdateIds = {
       for (final object in selected)
         if (object.kind != ObjectKind.stroke &&
@@ -164,6 +198,34 @@ unless the user's request asks for it. Never return markdown fences.
     )) {
       throw const AIServiceException('AIが選択範囲外のオブジェクトを変更しようとしました。');
     }
+    final replace = decoded['replaceSources'];
+    if (replace != null && replace is! bool) {
+      throw const AIServiceException('AI応答のJSON形式が不正です。');
+    }
+    final selectedInk = [
+      for (final object in selected)
+        if (object.kind == ObjectKind.stroke) object.id,
+    ];
+    // A regeneration must stay restorable, so unlinked new objects are tied
+    // to the selected ink they replace.
+    if (replace == true && selectedInk.isNotEmpty) {
+      for (var i = 0; i < operations.length; i++) {
+        final operation = operations[i];
+        if (operation.kind == AIOperationKind.create &&
+            operation.object.sourceIds.isEmpty) {
+          operations[i] = AIOperation(
+            operation.kind,
+            operation.object.copyWith(sourceIds: selectedInk),
+          );
+        }
+      }
+    }
+    final linked = {
+      for (final operation in operations)
+        if (operation.kind == AIOperationKind.create)
+          ...operation.object.sourceIds,
+    };
+    final replaceableIds = selectedInk.where(linked.contains).toSet();
     return AIProposal(
       documentId: request.document.id,
       pageId: request.pageId,
@@ -171,7 +233,36 @@ unless the user's request asks for it. Never return markdown fences.
       explanation: decoded['explanation'] as String,
       operations: operations,
       allowedUpdateIds: allowedUpdateIds,
+      replaceableIds: replaceableIds,
+      replaceSources: replace == true && replaceableIds.isNotEmpty,
     );
+  }
+
+  /// The model only receives `{x, y}` per ink point, so fill in the metadata
+  /// it cannot know before strict validation.
+  static Map<String, dynamic> _withInkDefaults(Map<String, dynamic> operation) {
+    final object = operation['object'];
+    if (object is! Map<String, dynamic> || object['points'] is! List) {
+      return operation;
+    }
+    return {
+      ...operation,
+      'object': {
+        ...object,
+        'points': [
+          for (final point in object['points'] as List)
+            point is Map<String, dynamic>
+                ? {
+                    'pressure': 1.0,
+                    'tilt': 0.0,
+                    'timestamp': 0,
+                    'device': 'ai',
+                    ...point,
+                  }
+                : point,
+        ],
+      },
+    };
   }
 
   /// POSTs [body] as JSON and returns the decoded success envelope.

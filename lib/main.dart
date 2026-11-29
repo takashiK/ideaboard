@@ -1269,13 +1269,7 @@ class _CanvasPageState extends State<CanvasPage> {
     final strokesOnly =
         selected.isNotEmpty &&
         selected.every((o) => o.kind == ObjectKind.stroke);
-    final restorable =
-        single != null &&
-        single.kind == ObjectKind.text &&
-        single.sourceIds.any(
-          (id) =>
-              _board.index[id]?.layerId == BoardController.handwritingLayerId,
-        );
+    final restoreTarget = selected.where(_board.isRestorable).firstOrNull;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1316,7 +1310,7 @@ class _CanvasPageState extends State<CanvasPage> {
                 : _objectLabel(single.kind),
             style: const TextStyle(fontSize: 12),
           ),
-          if (strokesOnly || restorable) ...[
+          if (strokesOnly || restoreTarget != null) ...[
             const SizedBox(height: 8),
             if (strokesOnly)
               FilledButton.tonalIcon(
@@ -1325,11 +1319,11 @@ class _CanvasPageState extends State<CanvasPage> {
                 icon: const Icon(Icons.text_fields, size: 16),
                 label: const Text('文字に変換'),
               ),
-            if (restorable)
+            if (restoreTarget != null)
               OutlinedButton.icon(
                 key: const ValueKey('restore-handwriting'),
                 onPressed: () =>
-                    _run(() => _board.restoreHandwriting(single.id)),
+                    _run(() => _board.restoreHandwriting(restoreTarget.id)),
                 icon: const Icon(Icons.gesture, size: 16),
                 label: const Text('手書きに戻す'),
               ),

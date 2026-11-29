@@ -353,7 +353,7 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
       } finally {
         service.close();
       }
-      proposal.preview(widget.controller);
+      if (proposal.operations.isNotEmpty) proposal.preview(widget.controller);
       if (mounted) setState(() => _proposal = proposal);
     });
   }
@@ -438,6 +438,7 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
           (proposal.documentId != widget.controller.document.id ||
               proposal.pageId != widget.controller.page.id ||
               proposal.baseRevision != widget.controller.document.revision);
+      final noChange = proposal != null && proposal.operations.isEmpty;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -570,16 +571,20 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
           if (proposal != null) ...[
             const Divider(height: 28),
             Text(
-              stale ? 'ボードが変更されたため、この案は適用できません' : 'AIの操作案',
+              noChange
+                  ? 'AIは変更を提案しませんでした'
+                  : stale
+                  ? 'ボードが変更されたため、この案は適用できません'
+                  : 'AIの操作案',
               style: TextStyle(
                 fontWeight: FontWeight.w600,
-                color: stale ? Colors.red : null,
+                color: stale && !noChange ? Colors.red : null,
               ),
             ),
             const SizedBox(height: 6),
             Text(proposal.explanation),
             const SizedBox(height: 8),
-            for (final operation in proposal.operations)
+            for (final operation in proposal.operations.take(8))
               ListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
@@ -601,19 +606,42 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+            if (proposal.operations.length > 8)
+              Text(
+                '他 ${proposal.operations.length - 8} 件',
+                style: const TextStyle(fontSize: 12, color: Color(0xff737d93)),
+              ),
+            if (proposal.replaceableIds.isNotEmpty)
+              CheckboxListTile(
+                key: const ValueKey('ai-replace-sources'),
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: proposal.replaceSources,
+                onChanged: stale || _busy
+                    ? null
+                    : (value) => setState(
+                        () => _proposal = proposal.withReplaceSources(
+                          value ?? false,
+                        ),
+                      ),
+                title: Text('元の手書き線${proposal.replaceableIds.length}本を置き換える'),
+                subtitle: const Text('元の線は非表示の原本として残り、「手書きに戻す」で復元できます。'),
+              ),
             Wrap(
               spacing: 8,
               children: [
-                FilledButton.icon(
-                  onPressed: stale || _busy ? null : _applyProposal,
-                  icon: const Icon(Icons.check),
-                  label: const Text('この案を適用'),
-                ),
+                if (!noChange)
+                  FilledButton.icon(
+                    onPressed: stale || _busy ? null : _applyProposal,
+                    icon: const Icon(Icons.check),
+                    label: const Text('この案を適用'),
+                  ),
                 TextButton(
                   onPressed: _busy
                       ? null
                       : () => setState(() => _proposal = null),
-                  child: const Text('破棄'),
+                  child: Text(noChange ? '閉じる' : '破棄'),
                 ),
               ],
             ),

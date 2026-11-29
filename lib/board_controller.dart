@@ -230,20 +230,43 @@ class BoardController extends ChangeNotifier {
         next.addAll(replacement);
       }
     }
-    _commitObjects(next, pieces.keys);
+    final orphans = _orphanedSources(next, [
+      for (final id in pieces.keys) ...index[id]!.sourceIds,
+    ]);
+    _commitObjects(
+      next.where((o) => !orphans.contains(o.id)).toList(),
+      pieces.keys,
+    );
     selection.removeWhere(pieces.containsKey);
     notifyListeners();
+  }
+
+  /// Hidden handwriting originals among [candidates] that no object in
+  /// [remaining] references any more; they would otherwise be unreachable.
+  Set<String> _orphanedSources(
+    List<BoardObject> remaining,
+    Iterable<String> candidates,
+  ) {
+    final referenced = {for (final o in remaining) ...o.sourceIds};
+    return {
+      for (final id in candidates)
+        if (index[id]?.layerId == handwritingLayerId &&
+            !referenced.contains(id))
+          id,
+    };
   }
 
   void deleteSelection() {
     if (selection.isEmpty) return;
     final removed = Set<String>.of(selection);
-    // Hidden handwriting originals go away with the text recognised from them.
-    for (final o in selected) {
-      for (final id in o.sourceIds) {
-        if (index[id]?.layerId == handwritingLayerId) removed.add(id);
-      }
-    }
+    // Hidden handwriting originals go away with the last result generated
+    // from them.
+    removed.addAll(
+      _orphanedSources(
+        page.objects.where((o) => !removed.contains(o.id)).toList(),
+        [for (final o in selected) ...o.sourceIds],
+      ),
+    );
     // Referenced raw inputs are preserved until their semantic result is removed.
     if (page.objects.any(
       (o) =>
@@ -401,6 +424,25 @@ class BoardController extends ChangeNotifier {
 
   static const handwritingLayerId = 'handwriting-source';
 
+  static List<BoardLayer> withHandwritingLayer(List<BoardLayer> layers) =>
+      layers.any((l) => l.id == handwritingLayerId)
+      ? layers
+      : [
+          const BoardLayer(
+            handwritingLayerId,
+            '手書き原本（非表示）',
+            visible: false,
+            locked: true,
+          ),
+          ...layers,
+        ];
+
+  /// Whether [object] was generated from ink that is kept as a hidden
+  /// source and can therefore be restored.
+  bool isRestorable(BoardObject object) =>
+      object.layerId != handwritingLayerId &&
+      object.sourceIds.any((id) => index[id]?.layerId == handwritingLayerId);
+
   /// Replaces handwritten [strokeIds] by [text]. The ink is kept as the
   /// recognition source on a hidden, locked layer so it can be restored.
   void convertHandwriting(List<String> strokeIds, BoardObject text) {
@@ -432,17 +474,7 @@ class BoardController extends ChangeNotifier {
     final result = text.copyWith(sourceIds: strokes.toList());
     BoardObject.fromJson(result.toJson());
     if (index[result.id] != null) throw StateError('Duplicate object IDs');
-    final layers = page.layers.any((l) => l.id == handwritingLayerId)
-        ? page.layers
-        : [
-            const BoardLayer(
-              handwritingLayerId,
-              '手書き原本（非表示）',
-              visible: false,
-              locked: true,
-            ),
-            ...page.layers,
-          ];
+    final layers = withHandwritingLayer(page.layers);
     commit(
       withPage(
         page.copyWith(
@@ -460,29 +492,59 @@ class BoardController extends ChangeNotifier {
     select({result.id});
   }
 
-  /// Undoes a handwriting conversion: the original ink returns to the text's
-  /// layer and the text is removed.
-  void restoreHandwriting(String textId) {
-    final text = index[textId];
-    if (text == null || !isEditable(text)) {
+  /// Undoes a handwriting or AI conversion: the original ink returns to the
+  /// result's layer and every object generated from that ink is removed.
+  void restoreHandwriting(String resultId) {
+    final result = index[resultId];
+    if (result == null || !isEditable(result)) {
       throw StateError('Cannot edit missing or locked objects');
     }
-    final sources = text.sourceIds
+    final sources = result.sourceIds
         .where((id) => index[id]?.layerId == handwritingLayerId)
         .toSet();
     if (sources.isEmpty) throw StateError('手書きの原本が見つかりません。');
+    // Expand until closed so no hidden ink loses its last referencing result.
+    final derived = <String>{};
+    var changed = true;
+    while (changed) {
+      changed = false;
+      for (final o in page.objects) {
+        if (derived.contains(o.id) ||
+            o.layerId == handwritingLayerId ||
+            !o.sourceIds.any(sources.contains)) {
+          continue;
+        }
+        derived.add(o.id);
+        changed = true;
+        sources.addAll(
+          o.sourceIds.where((id) => index[id]?.layerId == handwritingLayerId),
+        );
+      }
+    }
+    if (derived.any((id) => !isEditable(index[id]!))) {
+      throw StateError('同じ手書きから作られたオブジェクトにロック中のものがあります。');
+    }
     if (page.objects.any(
-      (o) => o.id != textId && o.sourceIds.any(sources.contains),
+      (o) =>
+          !derived.contains(o.id) &&
+          [
+            ...o.sourceIds,
+            ...o.childIds,
+            o.startId,
+            o.endId,
+          ].any(derived.contains),
     )) {
-      throw StateError('他のオブジェクトも同じ手書きを参照しています。');
+      throw StateError('他のオブジェクトが変換結果を参照しているため戻せません。');
     }
     commit(
       withPage(
         page.copyWith(
           objects: [
             for (final o in page.objects)
-              if (o.id != textId)
-                sources.contains(o.id) ? o.copyWith(layerId: text.layerId) : o,
+              if (!derived.contains(o.id))
+                sources.contains(o.id)
+                    ? o.copyWith(layerId: result.layerId)
+                    : o,
           ],
         ),
       ),

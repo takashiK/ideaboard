@@ -743,6 +743,8 @@ BoardObject strokeFromWorld(
     layerId: template.layerId,
     color: template.color,
     width: template.width,
+    // Pieces of a generated stroke stay linked to the ink it replaced.
+    sourceIds: template.sourceIds,
     points: [
       for (final p in world)
         InkPoint(

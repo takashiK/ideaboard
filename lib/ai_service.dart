@@ -71,14 +71,35 @@ class AIProposal {
     required List<AIOperation> operations,
     required this.explanation,
     Set<String> allowedUpdateIds = const {},
+    Set<String> replaceableIds = const {},
+    this.replaceSources = false,
   }) : operations = List.unmodifiable(operations),
-       allowedUpdateIds = Set.unmodifiable(allowedUpdateIds);
+       allowedUpdateIds = Set.unmodifiable(allowedUpdateIds),
+       replaceableIds = Set.unmodifiable(replaceableIds);
   final String documentId;
   final String pageId;
   final int baseRevision;
   final List<AIOperation> operations;
   final String explanation;
   final Set<String> allowedUpdateIds;
+
+  /// Selected raw ink that the created objects were generated from.
+  final Set<String> replaceableIds;
+
+  /// When set, [replaceableIds] move to the hidden handwriting-source layer
+  /// on apply, so the result replaces the ink and can be restored later.
+  final bool replaceSources;
+
+  AIProposal withReplaceSources(bool value) => AIProposal(
+    documentId: documentId,
+    pageId: pageId,
+    baseRevision: baseRevision,
+    operations: operations,
+    explanation: explanation,
+    allowedUpdateIds: allowedUpdateIds,
+    replaceableIds: replaceableIds,
+    replaceSources: value,
+  );
 
   Map<String, dynamic> toJson() => {
     'documentId': documentId,
@@ -87,18 +108,24 @@ class AIProposal {
     'explanation': explanation,
     'operations': operations.map((o) => o.toJson()).toList(),
     'allowedUpdateIds': allowedUpdateIds.toList(),
+    'replaceableIds': replaceableIds.toList(),
+    'replaceSources': replaceSources,
   };
 
   factory AIProposal.fromJson(Map<String, dynamic> json) {
     final allowedUpdateIds = json['allowedUpdateIds'];
+    final replaceableIds = json['replaceableIds'];
+    bool isIdList(Object? value) =>
+        value == null ||
+        (value is List<dynamic> && value.every((id) => id is String));
     if (json['documentId'] is! String ||
         json['pageId'] is! String ||
         json['baseRevision'] is! int ||
         json['explanation'] is! String ||
         json['operations'] is! List<dynamic> ||
-        (allowedUpdateIds != null &&
-            (allowedUpdateIds is! List<dynamic> ||
-                allowedUpdateIds.any((id) => id is! String)))) {
+        !isIdList(allowedUpdateIds) ||
+        !isIdList(replaceableIds) ||
+        (json['replaceSources'] != null && json['replaceSources'] is! bool)) {
       throw const FormatException('Invalid AI proposal envelope');
     }
     return AIProposal(
@@ -109,6 +136,10 @@ class AIProposal {
       allowedUpdateIds: allowedUpdateIds is List<dynamic>
           ? allowedUpdateIds.cast<String>().toSet()
           : const {},
+      replaceableIds: replaceableIds is List<dynamic>
+          ? replaceableIds.cast<String>().toSet()
+          : const {},
+      replaceSources: json['replaceSources'] == true,
       operations: (json['operations'] as List<dynamic>).map((o) {
         if (o is! Map<String, dynamic>) {
           throw const FormatException('Invalid AI operation');
@@ -163,9 +194,36 @@ class AIProposal {
       }
       objects[object.id] = object;
     }
+    var layers = controller.page.layers;
+    if (replaceSources && replaceableIds.isNotEmpty) {
+      final created = {
+        for (final operation in operations)
+          if (operation.kind == AIOperationKind.create) operation.object.id,
+      };
+      final linked = {for (final id in created) ...objects[id]!.sourceIds};
+      for (final id in replaceableIds) {
+        final source = objects[id];
+        if (source == null ||
+            source.kind != ObjectKind.stroke ||
+            !controller.isEditable(source) ||
+            touched.contains(id) ||
+            !linked.contains(id)) {
+          throw StateError('置き換える手書き線が見つからないか、編集できません。');
+        }
+        objects[id] = source.copyWith(
+          layerId: BoardController.handwritingLayerId,
+        );
+      }
+      layers = BoardController.withHandwritingLayer(layers);
+    }
     return BoardDocument.decode(
       controller
-          .withPage(controller.page.copyWith(objects: objects.values.toList()))
+          .withPage(
+            controller.page.copyWith(
+              layers: layers,
+              objects: objects.values.toList(),
+            ),
+          )
           .encode(),
     );
   }
