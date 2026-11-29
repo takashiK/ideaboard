@@ -4,9 +4,11 @@ import 'dart:ui';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:ideaboard/ai_health.dart';
 import 'package:ideaboard/ai_service.dart';
 import 'package:ideaboard/document.dart';
 import 'package:ideaboard/gemini_ai_service.dart';
+import 'package:ideaboard/remote_ai_service.dart';
 
 void main() {
   test(
@@ -213,5 +215,110 @@ void main() {
       ),
       throwsA(isA<AIServiceException>()),
     );
+  });
+
+  test('connection test checks the configured model via GET and generates '
+      'with the fast model without board instructions', () async {
+    final sent = <http.Request>[];
+    final client = MockClient((request) async {
+      sent.add(request);
+      if (request.method == 'GET') {
+        return http.Response(
+          jsonEncode({'name': 'models/gemini-3.8-flash'}),
+          200,
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'candidates': [
+            {
+              'content': {
+                'parts': [
+                  {'text': '{"ok":true}'},
+                ],
+              },
+            },
+          ],
+        }),
+        200,
+      );
+    });
+    addTearDown(client.close);
+    final service = GeminiAIService(apiKey: 'test-key', client: client);
+
+    await service.checkConnection(AICancellation());
+
+    expect(sent.first.method, 'GET');
+    expect(sent.first.url.path, '/v1beta/models/gemini-3.8-flash');
+    expect(sent.first.headers['x-goog-api-key'], 'test-key');
+    expect(
+      sent.last.url.path,
+      '/v1beta/models/${GeminiAIService.connectionTestModel}:generateContent',
+    );
+    expect(jsonDecode(sent.last.body), isNot(contains('systemInstruction')));
+  });
+
+  test('503 is reported as congestion and tracked per model', () async {
+    final client = MockClient(
+      (_) async => http.Response(
+        jsonEncode({
+          'error': {
+            'code': 503,
+            'message': 'high demand',
+            'status': 'UNAVAILABLE',
+          },
+        }),
+        503,
+      ),
+    );
+    addTearDown(client.close);
+    final document = BoardDocument(
+      id: 'doc-1',
+      name: 'Board',
+      pages: [
+        BoardPage(
+          id: 'page-1',
+          name: 'Page',
+          objects: [
+            BoardObject(
+              id: 'a',
+              kind: ObjectKind.text,
+              bounds: const Rect.fromLTWH(0, 0, 20, 20),
+              text: 'a',
+            ),
+          ],
+        ),
+      ],
+      updatedAt: DateTime.utc(2026),
+    );
+    var now = DateTime.utc(2026, 11, 29, 12);
+    final monitor = AIHealthMonitor(clock: () => now);
+    final service = GeminiAIService(apiKey: 'test-key', client: client);
+
+    try {
+      await service.propose(
+        AIRequest(
+          document: document,
+          pageId: 'page-1',
+          prompt: 'Do it',
+          selectedIds: {'a'},
+        ),
+        AICancellation(),
+      );
+      fail('expected congestion error');
+    } on AIServiceException catch (error) {
+      expect(error.kind, AIFailureKind.overloaded);
+      expect(error.message, contains('混雑'));
+      monitor.recordFailure('gemini', 'gemini-3.8-flash', error);
+    }
+
+    expect(
+      monitor.latest('gemini', 'gemini-3.8-flash')?.state,
+      AIHealthState.overloaded,
+    );
+    expect(monitor.describe('gemini', 'gemini-3.8-flash'), contains('混雑中'));
+    expect(monitor.latest('gemini', 'other-model'), isNull);
+    now = now.add(AIHealthMonitor.window + const Duration(minutes: 1));
+    expect(monitor.latest('gemini', 'gemini-3.8-flash'), isNull);
   });
 }

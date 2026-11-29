@@ -7,9 +7,18 @@ import 'package:http/http.dart' as http;
 import 'ai_service.dart';
 import 'document.dart';
 
+/// Failure categories that indicate the provider's load state.
+enum AIFailureKind { overloaded, rateLimited, timeout, other }
+
 class AIServiceException implements Exception {
-  const AIServiceException(this.message);
+  const AIServiceException(
+    this.message, {
+    this.kind = AIFailureKind.other,
+    this.statusCode,
+  });
   final String message;
+  final AIFailureKind kind;
+  final int? statusCode;
 
   @override
   String toString() => message;
@@ -42,17 +51,25 @@ unless the user's request asks for it. Never return markdown fences.
   void close();
 
   /// Sends [prompt] with [systemPrompt] and returns the model's JSON text.
+  /// For a [connectionTest] the board instructions are omitted and an
+  /// implementation may use a faster model than the configured one.
   Future<String> generate(
     String prompt,
     AICancellation cancellation, {
     required int maxOutputTokens,
+    bool connectionTest = false,
   });
 
+  /// Non-generative check that the configured model exists.
+  Future<void> verifyModel(AICancellation cancellation) async {}
+
   Future<void> checkConnection(AICancellation cancellation) async {
+    await verifyModel(cancellation);
     final response = await generate(
-      'Return this exact JSON: {"ok":true}',
+      'Reply with this exact JSON and nothing else: {"ok":true}',
       cancellation,
       maxOutputTokens: 1024,
+      connectionTest: true,
     );
     final decoded = decodeJson(response);
     if (decoded is! Map || decoded['ok'] != true) {
@@ -165,16 +182,27 @@ unless the user's request asks for it. Never return markdown fences.
     Map<String, Object?> body,
     AICancellation cancellation,
     Duration timeout,
+  ) => sendJson(client, 'POST', uri, headers, body, cancellation, timeout);
+
+  Future<Map<String, dynamic>> sendJson(
+    http.Client client,
+    String method,
+    Uri uri,
+    Map<String, String> headers,
+    Map<String, Object?>? body,
+    AICancellation cancellation,
+    Duration timeout,
   ) async {
-    final request =
-        http.AbortableRequest(
-            'POST',
-            uri,
-            abortTrigger: cancellation.whenCancelled,
-          )
-          ..headers['content-type'] = 'application/json'
-          ..headers.addAll(headers)
-          ..body = jsonEncode(body);
+    final request = http.AbortableRequest(
+      method,
+      uri,
+      abortTrigger: cancellation.whenCancelled,
+    )..headers.addAll(headers);
+    if (body != null) {
+      request
+        ..headers['content-type'] = 'application/json'
+        ..body = jsonEncode(body);
+    }
     try {
       // Non-streaming endpoints hold headers until generation finishes, so
       // the timeout must cover send() as well as the body read.
@@ -184,9 +212,22 @@ unless the user's request asks for it. Never return markdown fences.
       cancellation.throwIfCancelled();
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final message = errorMessage(response.body);
+        final kind = switch (response.statusCode) {
+          502 || 503 || 504 => AIFailureKind.overloaded,
+          429 => AIFailureKind.rateLimited,
+          _ => AIFailureKind.other,
+        };
+        final hint = switch (kind) {
+          AIFailureKind.overloaded => '\nモデルが混雑しています。数分おいて再試行してください。',
+          AIFailureKind.rateLimited =>
+            '\n利用上限（レート制限・クォータ）に達しました。時間をおくか、利用プランを確認してください。',
+          _ => '',
+        };
         throw AIServiceException(
           '$displayName エラー (${response.statusCode})'
-          '${message == null ? '' : ': $message'}',
+          '${message == null ? '' : ': $message'}$hint',
+          kind: kind,
+          statusCode: response.statusCode,
         );
       }
       final envelope = decodeJson(response.body);
@@ -196,7 +237,11 @@ unless the user's request asks for it. Never return markdown fences.
       return envelope;
     } on TimeoutException {
       cancellation.cancel();
-      throw const AIServiceException('AIへの接続がタイムアウトしました。');
+      throw AIServiceException(
+        'AIの応答が${timeout.inSeconds}秒以内に返りませんでした（タイムアウト）。'
+        'モデルが混雑している可能性があります。',
+        kind: AIFailureKind.timeout,
+      );
     } on http.RequestAbortedException {
       cancellation.throwIfCancelled();
       rethrow;

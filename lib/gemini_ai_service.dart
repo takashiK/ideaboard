@@ -15,6 +15,10 @@ class GeminiAIService extends RemoteAIService {
        client = client ?? http.Client();
 
   static const defaultModel = 'gemini-3.8-flash';
+
+  /// Fast, lightly loaded model used only for the connection test so that
+  /// congestion on [defaultModel] does not make key validation time out.
+  static const connectionTestModel = 'gemini-flash-lite-latest';
   static const _base = 'https://generativelanguage.googleapis.com/v1beta';
 
   final String apiKey;
@@ -35,27 +39,55 @@ class GeminiAIService extends RemoteAIService {
   String get displayName => 'Gemini API';
 
   @override
-  Future<String> generate(
-    String prompt,
-    AICancellation cancellation, {
-    required int maxOutputTokens,
-  }) async {
+  Future<void> verifyModel(AICancellation cancellation) async {
+    _checkSettings();
+    try {
+      await sendJson(
+        client,
+        'GET',
+        Uri.parse('$_base/models/$model'),
+        {'x-goog-api-key': apiKey},
+        null,
+        cancellation,
+        const Duration(seconds: 20),
+      );
+    } on AIServiceException catch (error) {
+      if (error.statusCode == 404) {
+        throw AIServiceException('Geminiモデル「$model」が見つかりません。モデル名を確認してください。');
+      }
+      rethrow;
+    }
+  }
+
+  void _checkSettings() {
     if (apiKey.trim().isEmpty) {
       throw const AIServiceException('Gemini APIキーを設定してください。');
     }
     if (!aiModelNamePattern.hasMatch(model)) {
       throw const AIServiceException('Geminiモデル名が不正です。');
     }
+  }
+
+  @override
+  Future<String> generate(
+    String prompt,
+    AICancellation cancellation, {
+    required int maxOutputTokens,
+    bool connectionTest = false,
+  }) async {
+    _checkSettings();
+    final target = connectionTest ? connectionTestModel : model;
     final envelope = await postJson(
       client,
-      Uri.parse('$_base/models/$model:generateContent'),
+      Uri.parse('$_base/models/$target:generateContent'),
       {'x-goog-api-key': apiKey},
       {
-        'systemInstruction': {
-          'parts': [
-            {'text': RemoteAIService.systemPrompt},
-          ],
-        },
+        if (!connectionTest)
+          'systemInstruction': {
+            'parts': [
+              {'text': RemoteAIService.systemPrompt},
+            ],
+          },
         'contents': [
           {
             'role': 'user',

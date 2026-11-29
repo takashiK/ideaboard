@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'ai_health.dart';
 import 'ai_service.dart';
 import 'board_controller.dart';
 import 'document.dart';
@@ -38,6 +39,7 @@ enum _Provider {
     defaultModel: GeminiAIService.defaultModel,
     keyUrl: 'https://aistudio.google.com/app/apikey',
     keyLinkLabel: 'Google AI StudioでAPIキーを取得',
+    statusUrl: 'https://aistudio.google.com/status',
     note: 'Google Gemini APIに接続します。APIキーが必要です。',
     terms: 'GoogleのAPI利用条件・データ取扱いが適用されます。利用料金が発生する場合があります。',
   ),
@@ -50,6 +52,7 @@ enum _Provider {
     defaultModel: OpenAIAIService.defaultModel,
     keyUrl: 'https://platform.openai.com/api-keys',
     keyLinkLabel: 'OpenAI PlatformでAPIキーを取得',
+    statusUrl: 'https://status.openai.com',
     note: 'OpenAI APIに接続します。APIキーと従量課金の設定が必要です（ChatGPTの契約とは別です）。',
     terms: 'OpenAIのAPI利用条件・データ取扱いが適用されます。従量課金の利用料金が発生します。',
   );
@@ -63,6 +66,7 @@ enum _Provider {
     required this.defaultModel,
     required this.keyUrl,
     required this.keyLinkLabel,
+    required this.statusUrl,
     required this.note,
     required this.terms,
   });
@@ -75,6 +79,7 @@ enum _Provider {
   final String defaultModel;
   final String keyUrl;
   final String keyLinkLabel;
+  final String statusUrl;
   final String note;
   final String terms;
 
@@ -84,6 +89,7 @@ enum _Provider {
 
 class _AIAssistantPanelState extends State<AIAssistantPanel> {
   static const _providerName = 'ai.provider';
+  final _health = AIHealthMonitor.shared;
 
   _Provider _provider = _Provider.gemini;
   final _settings = <_Provider, ({String key, String model})>{};
@@ -266,6 +272,16 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
                   Text('依頼: ${request.prompt}'),
                   const SizedBox(height: 8),
                   Text('選択内容:\n$content'),
+                  if (_health.latest(_provider.id, _model.text.trim())
+                      case final record? when record.isWarning) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '⚠ ${_model.text.trim()} の直近の状態: '
+                      '${_health.describe(_provider.id, _model.text.trim())}\n'
+                      '送信しても時間がかかるか、失敗する可能性があります。',
+                      style: const TextStyle(color: Colors.deepOrange),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Text(
                     _provider.terms,
@@ -323,10 +339,17 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
       await _save();
       final cancellation = AICancellation();
       _cancellation = cancellation;
+      final providerId = _provider.id;
+      final model = _model.text.trim();
       final service = _service();
+      final stopwatch = Stopwatch()..start();
       final AIProposal proposal;
       try {
         proposal = await service.propose(request, cancellation);
+        _health.recordSuccess(providerId, model, stopwatch.elapsed);
+      } on AIServiceException catch (error) {
+        _health.recordFailure(providerId, model, error);
+        rethrow;
       } finally {
         service.close();
       }
@@ -349,6 +372,59 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
     } on StateError catch (error) {
       setState(() => _error = error.message);
     }
+  }
+
+  Widget _healthReport() {
+    final model = _model.text.trim();
+    final record = _health.latest(_provider.id, model);
+    final warning = record?.isWarning ?? false;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              record == null
+                  ? Icons.help_outline
+                  : warning
+                  ? Icons.warning_amber_rounded
+                  : Icons.check_circle_outline,
+              size: 16,
+              color: record == null
+                  ? const Color(0xff737d93)
+                  : warning
+                  ? Colors.deepOrange
+                  : Colors.green,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                '混雑状況: ${_health.describe(_provider.id, model)}',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: warning ? Colors.deepOrange : null,
+                ),
+              ),
+            ),
+          ],
+        ),
+        Text(
+          'このアプリから同じモデルへの直近の依頼結果に基づきます。'
+          '公式ステータスはモデル単位の混雑を示さないことがあります。'
+          '${_provider == _Provider.gemini ? '\n接続テストはキーとモデル名を確認し、生成の確認には混雑しにくい '
+                    '${GeminiAIService.connectionTestModel} を使います。' : ''}',
+          style: const TextStyle(fontSize: 11, color: Color(0xff737d93)),
+        ),
+        TextButton.icon(
+          onPressed: () => launchUrl(
+            Uri.parse(_provider.statusUrl),
+            mode: LaunchMode.externalApplication,
+          ),
+          icon: const Icon(Icons.monitor_heart_outlined, size: 16),
+          label: Text('${_provider.label}の公式ステータスを開く'),
+        ),
+      ],
+    );
   }
 
   @override
@@ -432,6 +508,8 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
             ),
             onChanged: (_) => setState(() => _verified = false),
           ),
+          const SizedBox(height: 6),
+          _healthReport(),
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,

@@ -40,6 +40,7 @@ class OpenAIAIService extends RemoteAIService {
     String prompt,
     AICancellation cancellation, {
     required int maxOutputTokens,
+    bool connectionTest = false,
   }) async {
     if (apiKey.trim().isEmpty) {
       throw const AIServiceException('OpenAI APIキーを設定してください。');
@@ -53,7 +54,7 @@ class OpenAIAIService extends RemoteAIService {
       {'authorization': 'Bearer $apiKey'},
       {
         'model': model,
-        'instructions': RemoteAIService.systemPrompt,
+        if (!connectionTest) 'instructions': RemoteAIService.systemPrompt,
         'input': prompt,
         'text': {
           'format': {'type': 'json_object'},

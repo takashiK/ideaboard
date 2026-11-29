@@ -113,6 +113,10 @@ AIを使うときは、キャンバスで対象の図形・文字・手書き線
 
 応答は操作案として検証され、作成・更新するオブジェクトを確認してから適用できます。AIがボードを直接変更することはなく、対象のボードが提案後に変更された場合は古い案を適用できません。適用した一括変更はUndoで戻せます。処理中はキャンセルできます。
 
+接続テストでは、まずモデル情報の取得（Gemini: `GET /v1beta/models/{model}`、生成なし）で設定したキーとモデル名を確認し、その後Geminiでは混雑しにくい高速モデル `gemini-flash-lite-latest` で短い生成を行います。実際の依頼には設定したモデル（既定 `gemini-3.8-flash`）を使います。OpenAIは設定したモデルで短い応答を確認します。
+
+モデル入力欄の下に「混雑状況」を表示します。これは、このアプリから同じモデルへ直近30分以内に依頼した結果（正常、30秒以上の遅延、HTTP 502/503/504の混雑、429の利用上限、タイムアウト）です。混雑や遅延を記録したモデルに送信しようとすると、確認画面に注意を表示します。Google AI Studioの公式ステータスページ（https://aistudio.google.com/status）は公開APIを持たず、特定モデルが503を返している間も「正常」と表示されることがあるため、アプリからは自動取得せず、パネルのボタンで開けるようにしています。
+
 現在の接続先はGoogle Gemini APIとOpenAI APIです。Anthropic Claude、GitHub Copilotには接続しません。GitHub CopilotやChatGPT（Plus等）の契約はAPIキーの代わりにはなりません。OpenAI APIは従量課金のため、OpenAI Platformで支払い設定が必要です。OpenAIへの要求はResponses API（`store: false`）で送信し、応答をOpenAI側に保存しないよう指定します。各社のAPI利用条件・データ取扱いと利用料金を確認してください。画像・音声を含むマルチモーダル認識は未対応です。
 
 `lib/ai_service.dart` の `AIService.propose` は不変のドキュメントスナップショットとキャンセルトークンを受け取り、操作案を返します。`AIProposal.fromJson` が受け取る形式は以下です（`object` は `BoardObject.toJson()` の完全な形式）。
