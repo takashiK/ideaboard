@@ -10,6 +10,8 @@ import 'ai_service.dart';
 import 'board_controller.dart';
 import 'document.dart';
 import 'gemini_ai_service.dart';
+import 'openai_ai_service.dart';
+import 'remote_ai_service.dart';
 import 'secret_store.dart';
 
 class AIAssistantPanel extends StatefulWidget {
@@ -26,13 +28,67 @@ class AIAssistantPanel extends StatefulWidget {
   State<AIAssistantPanel> createState() => _AIAssistantPanelState();
 }
 
-class _AIAssistantPanelState extends State<AIAssistantPanel> {
-  static const _apiKeyName = 'ai.gemini.apiKey';
-  static const _modelName = 'ai.gemini.model';
-  static const _defaultModel = 'gemini-3.8-flash';
+enum _Provider {
+  gemini(
+    id: 'gemini',
+    label: 'Google Gemini',
+    apiName: 'Gemini API',
+    keyName: 'ai.gemini.apiKey',
+    modelName: 'ai.gemini.model',
+    defaultModel: GeminiAIService.defaultModel,
+    keyUrl: 'https://aistudio.google.com/app/apikey',
+    keyLinkLabel: 'Google AI StudioでAPIキーを取得',
+    note: 'Google Gemini APIに接続します。APIキーが必要です。',
+    terms: 'GoogleのAPI利用条件・データ取扱いが適用されます。利用料金が発生する場合があります。',
+  ),
+  openAI(
+    id: 'openai',
+    label: 'OpenAI',
+    apiName: 'OpenAI API',
+    keyName: 'ai.openai.apiKey',
+    modelName: 'ai.openai.model',
+    defaultModel: OpenAIAIService.defaultModel,
+    keyUrl: 'https://platform.openai.com/api-keys',
+    keyLinkLabel: 'OpenAI PlatformでAPIキーを取得',
+    note: 'OpenAI APIに接続します。APIキーと従量課金の設定が必要です（ChatGPTの契約とは別です）。',
+    terms: 'OpenAIのAPI利用条件・データ取扱いが適用されます。従量課金の利用料金が発生します。',
+  );
 
+  const _Provider({
+    required this.id,
+    required this.label,
+    required this.apiName,
+    required this.keyName,
+    required this.modelName,
+    required this.defaultModel,
+    required this.keyUrl,
+    required this.keyLinkLabel,
+    required this.note,
+    required this.terms,
+  });
+
+  final String id;
+  final String label;
+  final String apiName;
+  final String keyName;
+  final String modelName;
+  final String defaultModel;
+  final String keyUrl;
+  final String keyLinkLabel;
+  final String note;
+  final String terms;
+
+  static _Provider fromId(String? id) =>
+      values.firstWhere((p) => p.id == id, orElse: () => gemini);
+}
+
+class _AIAssistantPanelState extends State<AIAssistantPanel> {
+  static const _providerName = 'ai.provider';
+
+  _Provider _provider = _Provider.gemini;
+  final _settings = <_Provider, ({String key, String model})>{};
   final _apiKey = TextEditingController();
-  final _model = TextEditingController(text: _defaultModel);
+  final _model = TextEditingController(text: _Provider.gemini.defaultModel);
   final _prompt = TextEditingController();
   AICancellation? _cancellation;
   AIProposal? _proposal;
@@ -59,14 +115,19 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
 
   Future<void> _load() async {
     try {
-      final values = await Future.wait([
-        widget.secrets.read(_apiKeyName),
-        widget.secrets.read(_modelName),
-      ]);
+      final provider = _Provider.fromId(
+        await widget.secrets.read(_providerName),
+      );
+      for (final p in _Provider.values) {
+        final key = await widget.secrets.read(p.keyName);
+        final model = await widget.secrets.read(p.modelName);
+        _settings[p] = (key: key ?? '', model: model ?? p.defaultModel);
+      }
       if (!mounted) return;
       setState(() {
-        _apiKey.text = values[0] ?? '';
-        _model.text = values[1] ?? _defaultModel;
+        _provider = provider;
+        _apiKey.text = _settings[provider]!.key;
+        _model.text = _settings[provider]!.model;
         _loading = false;
       });
     } on FileSystemException catch (error) {
@@ -89,12 +150,32 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
   Future<void> _save() async {
     final key = _apiKey.text.trim();
     final model = _model.text.trim();
-    if (key.isEmpty) throw const AIServiceException('Gemini APIキーを入力してください。');
-    if (!RegExp(r'^[a-zA-Z0-9._-]{1,100}$').hasMatch(model)) {
-      throw const AIServiceException('Geminiモデル名が不正です。');
+    final provider = _provider;
+    if (key.isEmpty) {
+      throw AIServiceException('${provider.apiName}キーを入力してください。');
     }
-    await widget.secrets.write(_apiKeyName, key);
-    await widget.secrets.write(_modelName, model);
+    if (!aiModelNamePattern.hasMatch(model)) {
+      throw AIServiceException('${provider.label}のモデル名が不正です。');
+    }
+    await widget.secrets.write(provider.keyName, key);
+    await widget.secrets.write(provider.modelName, model);
+    await widget.secrets.write(_providerName, provider.id);
+    _settings[provider] = (key: key, model: model);
+  }
+
+  void _selectProvider(_Provider provider) {
+    if (provider == _provider) return;
+    _settings[_provider] = (key: _apiKey.text, model: _model.text);
+    final next = _settings[provider] ?? (key: '', model: provider.defaultModel);
+    setState(() {
+      _provider = provider;
+      _apiKey.text = next.key;
+      _model.text = next.model;
+      _verified = false;
+      _showKey = false;
+      _proposal = null;
+      _error = null;
+    });
   }
 
   Future<void> _connect() async {
@@ -112,8 +193,16 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
     });
   }
 
-  GeminiAIService _service() =>
-      GeminiAIService(apiKey: _apiKey.text.trim(), model: _model.text.trim());
+  RemoteAIService _service() => switch (_provider) {
+    _Provider.gemini => GeminiAIService(
+      apiKey: _apiKey.text.trim(),
+      model: _model.text.trim(),
+    ),
+    _Provider.openAI => OpenAIAIService(
+      apiKey: _apiKey.text.trim(),
+      model: _model.text.trim(),
+    ),
+  };
 
   Future<void> _run(Future<void> Function() action) async {
     setState(() {
@@ -162,7 +251,7 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
     return await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
-            title: const Text('Google Geminiへ送信'),
+            title: Text('${_provider.label}へ送信'),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -170,7 +259,7 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
                 children: [
                   Text(
                     '依頼文、ボード名・ページ名、選択した${selected.length}個のオブジェクト情報を'
-                    'Gemini APIへ送信します。図形の位置・色・文字と、選択した手書き線の座標も送ります。'
+                    '${_provider.apiName}へ送信します。図形の位置・色・文字と、選択した手書き線の座標も送ります。'
                     '選択していないページや画像・音声のデータは送りません。',
                   ),
                   const SizedBox(height: 12),
@@ -178,9 +267,12 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
                   const SizedBox(height: 8),
                   Text('選択内容:\n$content'),
                   const SizedBox(height: 12),
-                  const Text(
-                    'GoogleのAPI利用条件・データ取扱いが適用されます。利用料金が発生する場合があります。',
-                    style: TextStyle(fontSize: 12, color: Color(0xff737d93)),
+                  Text(
+                    _provider.terms,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xff737d93),
+                    ),
                   ),
                 ],
               ),
@@ -285,24 +377,36 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
             ],
           ),
           const SizedBox(height: 12),
-          const Text(
-            'Google Gemini APIに接続します。APIキーが必要です。GitHub Copilotの契約とは別のサービスです。',
-            style: TextStyle(fontSize: 12, color: Color(0xff737d93)),
+          SegmentedButton<_Provider>(
+            segments: [
+              for (final p in _Provider.values)
+                ButtonSegment(value: p, label: Text(p.label)),
+            ],
+            selected: {_provider},
+            showSelectedIcon: false,
+            onSelectionChanged: _loading || _busy
+                ? null
+                : (value) => _selectProvider(value.single),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '${_provider.note} GitHub Copilotの契約とは別のサービスです。',
+            style: const TextStyle(fontSize: 12, color: Color(0xff737d93)),
           ),
           TextButton.icon(
             onPressed: () => launchUrl(
-              Uri.https('aistudio.google.com', '/app/apikey'),
+              Uri.parse(_provider.keyUrl),
               mode: LaunchMode.externalApplication,
             ),
             icon: const Icon(Icons.open_in_new, size: 16),
-            label: const Text('Google AI StudioでAPIキーを取得'),
+            label: Text(_provider.keyLinkLabel),
           ),
           TextField(
             controller: _apiKey,
             enabled: !_loading && !_busy,
             obscureText: !_showKey,
             decoration: InputDecoration(
-              labelText: 'Gemini APIキー',
+              labelText: '${_provider.apiName}キー',
               isDense: true,
               border: const OutlineInputBorder(),
               suffixIcon: IconButton(

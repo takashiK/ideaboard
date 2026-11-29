@@ -76,6 +76,11 @@ void main() {
         await tester.pumpAndSettle();
       }
       expect(find.textContaining('Google Gemini APIに接続'), findsOneWidget);
+      await tester.ensureVisible(find.text('OpenAI'));
+      await tester.tap(find.text('OpenAI'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('OpenAI APIに接続'), findsOneWidget);
+      expect(find.text('OpenAI APIキー'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
