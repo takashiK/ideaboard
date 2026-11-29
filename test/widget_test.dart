@@ -12,6 +12,7 @@ import 'package:ideaboard/color_picker.dart';
 import 'package:ideaboard/document.dart';
 import 'package:ideaboard/handwriting.dart';
 import 'package:ideaboard/main.dart';
+import 'package:ideaboard/secret_store.dart';
 import 'package:ideaboard/shape_geometry.dart';
 import 'package:ideaboard/storage.dart';
 
@@ -63,17 +64,18 @@ void main() {
             onError: (e) => fail('$e'),
             saveLabel: '保存済み',
             saveFailed: false,
+            secrets: MemorySecretStore(),
           ),
         ),
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('canvas-input')), findsOneWidget);
-      if (find.textContaining('AI連携は未接続').evaluate().isEmpty) {
+      if (find.textContaining('Google Gemini APIに接続').evaluate().isEmpty) {
         await tester.tap(find.byTooltip('プロパティ・AIパネル'));
         await tester.pumpAndSettle();
       }
-      expect(find.textContaining('AI連携は未接続'), findsOneWidget);
+      expect(find.textContaining('Google Gemini APIに接続'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
@@ -289,6 +291,7 @@ void main() {
           onError: (e) => fail('$e'),
           saveLabel: '保存済み',
           saveFailed: false,
+          secrets: MemorySecretStore(),
         ),
       ),
     );
@@ -392,6 +395,7 @@ void main() {
           onError: (e) => fail('$e'),
           saveLabel: '保存済み',
           saveFailed: false,
+          secrets: MemorySecretStore(),
           recognizer: _FakeRecognizer(),
         ),
       ),

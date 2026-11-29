@@ -124,6 +124,7 @@ class ProtectedFileSecretStore implements SecretStore {
   final File file;
   final SecretCipher cipher;
   Map<String, String>? _values;
+  Future<void> _writeTail = Future<void>.value();
 
   Future<Map<String, String>> _load() async {
     if (_values case final values?) return values;
@@ -150,7 +151,17 @@ class ProtectedFileSecretStore implements SecretStore {
   Future<String?> read(String key) async => (await _load())[key];
 
   @override
-  Future<void> write(String key, String? value) async {
+  Future<void> write(String key, String? value) {
+    final previous = _writeTail;
+    final next = previous.then<void>(
+      (_) => _writeValue(key, value),
+      onError: (Object _, StackTrace _) => _writeValue(key, value),
+    );
+    _writeTail = next;
+    return next;
+  }
+
+  Future<void> _writeValue(String key, String? value) async {
     final values = Map.of(await _load());
     if (value == null) {
       if (values.remove(key) == null) return;

@@ -1,12 +1,19 @@
+import 'dart:async';
+
 import 'board_controller.dart';
 import 'document.dart';
 
 enum AIProvider { githubCopilot, google, openAI, anthropic }
 
 class AICancellation {
-  bool _cancelled = false;
+  final Completer<void> _completion = Completer<void>();
+  bool get _cancelled => _completion.isCompleted;
   bool get isCancelled => _cancelled;
-  void cancel() => _cancelled = true;
+  Future<void> get whenCancelled => _completion.future;
+  void cancel() {
+    if (!_completion.isCompleted) _completion.complete();
+  }
+
   void throwIfCancelled() {
     if (_cancelled) throw StateError('AI request cancelled');
   }
@@ -63,12 +70,15 @@ class AIProposal {
     required this.baseRevision,
     required List<AIOperation> operations,
     required this.explanation,
-  }) : operations = List.unmodifiable(operations);
+    Set<String> allowedUpdateIds = const {},
+  }) : operations = List.unmodifiable(operations),
+       allowedUpdateIds = Set.unmodifiable(allowedUpdateIds);
   final String documentId;
   final String pageId;
   final int baseRevision;
   final List<AIOperation> operations;
   final String explanation;
+  final Set<String> allowedUpdateIds;
 
   Map<String, dynamic> toJson() => {
     'documentId': documentId,
@@ -76,14 +86,19 @@ class AIProposal {
     'baseRevision': baseRevision,
     'explanation': explanation,
     'operations': operations.map((o) => o.toJson()).toList(),
+    'allowedUpdateIds': allowedUpdateIds.toList(),
   };
 
   factory AIProposal.fromJson(Map<String, dynamic> json) {
+    final allowedUpdateIds = json['allowedUpdateIds'];
     if (json['documentId'] is! String ||
         json['pageId'] is! String ||
         json['baseRevision'] is! int ||
         json['explanation'] is! String ||
-        json['operations'] is! List<dynamic>) {
+        json['operations'] is! List<dynamic> ||
+        (allowedUpdateIds != null &&
+            (allowedUpdateIds is! List<dynamic> ||
+                allowedUpdateIds.any((id) => id is! String)))) {
       throw const FormatException('Invalid AI proposal envelope');
     }
     return AIProposal(
@@ -91,6 +106,9 @@ class AIProposal {
       pageId: json['pageId'] as String,
       baseRevision: json['baseRevision'] as int,
       explanation: json['explanation'] as String,
+      allowedUpdateIds: allowedUpdateIds is List<dynamic>
+          ? allowedUpdateIds.cast<String>().toSet()
+          : const {},
       operations: (json['operations'] as List<dynamic>).map((o) {
         if (o is! Map<String, dynamic>) {
           throw const FormatException('Invalid AI operation');
@@ -128,6 +146,9 @@ class AIProposal {
             throw StateError('AI object already exists');
           }
         case AIOperationKind.update:
+          if (!allowedUpdateIds.contains(object.id)) {
+            throw StateError('AI operation targets an unselected object');
+          }
           final original = objects[object.id];
           if (original == null || !controller.isEditable(original)) {
             throw StateError('AI target missing or locked');

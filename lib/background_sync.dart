@@ -21,24 +21,27 @@ CloudController createCloudController(
   SecretStore? secrets,
   DriveFactory? driveFactory,
 }) {
-  final root = store.directory.parent.path;
-  final separator = Platform.pathSeparator;
   return CloudController(
-    stateFile: File('$root${separator}cloud_sync.json'),
+    stateFile: File(
+      '${store.directory.parent.path}${Platform.pathSeparator}cloud_sync.json',
+    ),
     documents: documents,
     adopt: adopt,
     flushLocal: flushLocal,
-    secrets:
-        secrets ??
-        switch (SecretCipher.forPlatform()) {
-          final cipher? => ProtectedFileSecretStore(
-            File('$root${separator}cloud_secrets.bin'),
-            cipher,
-          ),
-          null => MemorySecretStore(),
-        },
+    secrets: secrets ?? secretStoreFor(store),
     launch: launch,
     driveFactory: driveFactory,
+  );
+}
+
+SecretStore secretStoreFor(DocumentStore store) {
+  final cipher = SecretCipher.forPlatform();
+  if (cipher == null) return MemorySecretStore();
+  return ProtectedFileSecretStore(
+    File(
+      '${store.directory.parent.path}${Platform.pathSeparator}cloud_secrets.bin',
+    ),
+    cipher,
   );
 }
 

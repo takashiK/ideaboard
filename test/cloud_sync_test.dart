@@ -122,6 +122,22 @@ void main() {
     );
   });
 
+  test('concurrent secret writes preserve keys from both callers', () async {
+    final dir = await Directory.systemTemp.createTemp('ideaboard_secret_queue');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/secrets.bin');
+    final store = ProtectedFileSecretStore(file, _SlowCipher());
+
+    await Future.wait([
+      store.write('ai.gemini.apiKey', 'gemini-key'),
+      store.write('cloud.oneDrive.refreshToken', 'refresh-token'),
+    ]);
+
+    final reopened = ProtectedFileSecretStore(file, _SlowCipher());
+    expect(await reopened.read('ai.gemini.apiKey'), 'gemini-key');
+    expect(await reopened.read('cloud.oneDrive.refreshToken'), 'refresh-token');
+  });
+
   test('DPAPI round-trips on Windows', () async {
     const cipher = DpapiCipher();
     final data = Uint8List.fromList(utf8.encode('token'));
@@ -446,4 +462,12 @@ class _XorCipher implements SecretCipher {
   Future<Uint8List> protect(Uint8List data) async => _xor(data);
   @override
   Future<Uint8List> unprotect(Uint8List data) async => _xor(data);
+}
+
+class _SlowCipher extends _XorCipher {
+  @override
+  Future<Uint8List> protect(Uint8List data) async {
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    return super.protect(data);
+  }
 }

@@ -368,6 +368,29 @@ void main() {
     },
   );
 
+  test('AI proposals cannot update objects outside their selected IDs', () {
+    final controller = BoardController(BoardDocument.empty());
+    addTearDown(controller.dispose);
+    final selected = rectangle('selected');
+    final unselected = rectangle('unselected', x: 200);
+    controller.addObjects([selected, unselected]);
+    final proposal = AIProposal(
+      documentId: controller.document.id,
+      pageId: controller.page.id,
+      baseRevision: controller.document.revision,
+      explanation: 'out-of-scope update',
+      allowedUpdateIds: {'selected'},
+      operations: [
+        AIOperation(
+          AIOperationKind.update,
+          unselected.translated(const Offset(10, 0)),
+        ),
+      ],
+    );
+
+    expect(() => proposal.preview(controller), throwsStateError);
+  });
+
   test('Store saves, replaces and recovers interrupted replacement without data loss', () async {
     final directory = await Directory.systemTemp.createTemp('ideaboard-store-');
     addTearDown(() => directory.delete(recursive: true));

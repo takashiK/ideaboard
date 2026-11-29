@@ -105,9 +105,15 @@ flutter build windows --dart-define=IDEABOARD_ONEDRIVE_CLIENT_ID=<id> `
 
 サインインはブラウザで行い、`127.0.0.1` / `localhost` の一時ポートでアプリが認可コードを受け取ります（PKCE使用）。全端末で同じクライアントIDを使ってください。
 
-## AI連携の基盤
+## AI連携（Google Gemini）
 
-AIパネルは未接続であることを表示します。GitHub Copilot / Google Gemini / OpenAI / Anthropic Claudeは連携候補であり、認証・外部通信・モデル呼び出しは実装していません。Copilotの課金アカウントがあることと、アプリが任意のAI APIを呼べることは別であり、各サービスの認証方式・利用条件を実接続時に確認する必要があります。秘密鍵はソースやボードJSONへ保存しない設計です。
+キャンバスのAIボタン（Windowsは右パネル、Androidは下部パネル）から Google Gemini API に接続できます。Google AI Studio でAPIキーを取得し、パネルに入力して「キーを保存して接続テスト」を押してください。モデル名は初期値 `gemini-3.8-flash` で、パネルから変更できます。APIキーはOSの保護機能（Windows: DPAPI、Android: Keystore）で暗号化した設定ファイルに保存し、ソースコードやボードJSONには含めません。
+
+AIを使うときは、キャンバスで対象の図形・文字・手書き線を選択し、依頼文を入力して「確認してAIに依頼」を押します。送信前に確認画面を表示し、対象の種類や文字、送信先、利用料金の可能性を案内します。送信するのは現在のボード名・ページ名・依頼文と選択したオブジェクト情報だけです。選択していないページや画像・音声のデータは送信しません。選択した手書き線は座標列を送信するため、外部送信に同意できる内容だけを対象にしてください。
+
+応答は操作案として検証され、作成・更新するオブジェクトを確認してから適用できます。AIがボードを直接変更することはなく、対象のボードが提案後に変更された場合は古い案を適用できません。適用した一括変更はUndoで戻せます。処理中はキャンセルできます。
+
+現在の接続先はGoogle Gemini APIのみです。OpenAI、Anthropic Claude、GitHub Copilotには接続しません。GitHub Copilotの契約はGemini APIキーの代わりにはなりません。APIキーはGoogle AI Studioで管理し、GoogleのAPI利用条件・データ取扱いと利用料金を確認してください。画像・音声を含むマルチモーダル認識は未対応です。
 
 `lib/ai_service.dart` の `AIService.propose` は不変のドキュメントスナップショットとキャンセルトークンを受け取り、操作案を返します。`AIProposal.fromJson` が受け取る形式は以下です（`object` は `BoardObject.toJson()` の完全な形式）。
 
@@ -117,6 +123,7 @@ AIパネルは未接続であることを表示します。GitHub Copilot / Goog
   "pageId": "page-id",
   "baseRevision": 3,
   "explanation": "図形を整える",
+  "allowedUpdateIds": ["selected-object-id"],
   "operations": [
     {"operation": "create", "object": {}}
   ]
@@ -125,7 +132,7 @@ AIパネルは未接続であることを表示します。GitHub Copilot / Goog
 
 上記の空の `object` は形式の説明用で、検証には通りません。サポート操作は `create` / `update`。不正な座標、ID、参照、ロック対象、変更済みリビジョンを拒否します。`preview(controller)` はドキュメントを変更せず、`apply(controller)` のみがUndo付きで適用します。手書き・画像・音声をAIで上書きすることは禁止し、変換結果は `sourceIds` で元入力に関連付けます。
 
-図形認識・音声入力・AI構造化はPhase 2/3で、今回のUIからは実行できません。Group / Audio / AIResultは保存モデルの基盤のみです。Androidの手書き認識（ML Kit、初回に日本語モデルをダウンロード）は実機未検証です。
+Geminiによる選択範囲の構造化案は利用できます。Group / Audio / AIResultの一部は保存モデルの基盤です。Androidの手書き認識（ML Kit、初回に日本語モデルをダウンロード）は実機未検証です。Geminiの実アカウントを使った通信確認には利用者自身のAPIキーが必要です。
 
 ## 性能
 

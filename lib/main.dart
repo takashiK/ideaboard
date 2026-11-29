@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:win32/win32.dart' show WindowsException;
 
+import 'ai_assistant.dart';
 import 'background_sync.dart';
 import 'board_controller.dart';
 import 'canvas_viewport.dart';
@@ -69,6 +70,7 @@ class _MyAppState extends State<MyApp>
   DocumentStore? _store;
   DocumentSaveQueue? _saveQueue;
   CloudController? _cloud;
+  SecretStore? _secrets;
   List<BoardDocument> _documents = [];
   BoardDocument? _opened;
 
@@ -100,10 +102,12 @@ class _MyAppState extends State<MyApp>
       // A background upload job (Android) may still be using the files.
       if (widget.cloudSync) await BackgroundSyncChannel.waitIdle();
       final store = widget.store ?? await DocumentStore.open();
+      final secrets = secretStoreFor(store);
       final documents = await store.loadAll();
       if (!mounted) return;
       setState(() {
         _store = store;
+        _secrets = secrets;
         _saveQueue = DocumentSaveQueue(
           store,
           onStatus: () {
@@ -150,6 +154,7 @@ class _MyAppState extends State<MyApp>
       adopt: _adoptRemote,
       flushLocal: _flush,
       launch: (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
+      secrets: _secrets,
     );
     cloud.addListener(_cloudChanged);
     _cloud = cloud;
@@ -496,6 +501,7 @@ class _MyAppState extends State<MyApp>
             onError: _showError,
             saveLabel: _saveLabel,
             saveFailed: _saveQueue!.lastError != null,
+            secrets: _secrets!,
             onSave: _saveNow,
             onBack: () async {
               if (await _flush() && mounted) setState(() => _opened = null);
@@ -717,6 +723,7 @@ class CanvasPage extends StatefulWidget {
     required this.onError,
     required this.saveLabel,
     required this.saveFailed,
+    required this.secrets,
     this.enabled = true,
     this.recognizer,
   });
@@ -729,6 +736,7 @@ class CanvasPage extends StatefulWidget {
   final void Function(Object) onError;
   final String saveLabel;
   final bool saveFailed;
+  final SecretStore secrets;
   @override
   State<CanvasPage> createState() => _CanvasPageState();
 }
@@ -1091,10 +1099,10 @@ class _CanvasPageState extends State<CanvasPage> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (context) => const SafeArea(
+      builder: (context) => SafeArea(
         child: SingleChildScrollView(
-          padding: EdgeInsets.all(24),
-          child: AIConnectionPanel(),
+          padding: const EdgeInsets.all(24),
+          child: AIAssistantPanel(controller: _board, secrets: widget.secrets),
         ),
       ),
     );
@@ -2119,7 +2127,10 @@ class _CanvasPageState extends State<CanvasPage> {
                               children: [
                                 _properties(),
                                 const Divider(height: 40),
-                                const AIConnectionPanel(),
+                                AIAssistantPanel(
+                                  controller: _board,
+                                  secrets: widget.secrets,
+                                ),
                               ],
                             ),
                           ),
@@ -2168,64 +2179,6 @@ class _CanvasPageState extends State<CanvasPage> {
         ),
       );
     },
-  );
-}
-
-class AIConnectionPanel extends StatelessWidget {
-  const AIConnectionPanel({super.key});
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      const Row(
-        children: [
-          Icon(Icons.auto_awesome, color: Color(0xff6366f1), size: 22),
-          SizedBox(width: 8),
-          Text('AI Assistant', style: TextStyle(fontWeight: FontWeight.bold)),
-        ],
-      ),
-      const SizedBox(height: 16),
-      Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: const Color(0xfff0f1ff),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: const Text(
-          'AI連携は未接続です。\n現在は基本キャンバス（Phase 1）をご利用いただけます。',
-          style: TextStyle(fontSize: 13),
-        ),
-      ),
-      const SizedBox(height: 16),
-      const Text('連携候補', style: TextStyle(fontWeight: FontWeight.w600)),
-      const SizedBox(height: 8),
-      for (final name in [
-        'GitHub Copilot',
-        'Google Gemini',
-        'OpenAI',
-        'Anthropic Claude',
-      ])
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Row(
-            children: [
-              const Icon(Icons.link_off, size: 16, color: Color(0xff9da5bd)),
-              const SizedBox(width: 8),
-              Expanded(child: Text(name, style: const TextStyle(fontSize: 13))),
-              const Text(
-                '未接続',
-                style: TextStyle(fontSize: 11, color: Color(0xff737d93)),
-              ),
-            ],
-          ),
-        ),
-      const SizedBox(height: 16),
-      const Text(
-        'AIの変更は操作案として検証し、プレビューと承認後に適用する設計です。元の入力は保持します。',
-        style: TextStyle(fontSize: 12, color: Color(0xff737d93)),
-      ),
-    ],
   );
 }
 
