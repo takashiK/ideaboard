@@ -38,6 +38,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
+  // window_manager's destroy() only posts WM_QUIT, leaving the window and
+  // the Flutter engine alive. Shut them down while COM is still initialized;
+  // tearing the engine down after CoUninitialize stalls exit for ~20 seconds.
+  window.Destroy();
+
   ::CoUninitialize();
   return EXIT_SUCCESS;
 }

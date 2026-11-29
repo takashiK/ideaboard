@@ -104,6 +104,10 @@ class DocumentSaveQueue {
   bool get hasPending => _pending.isNotEmpty;
   bool get isSaving => _active != null;
 
+  /// Newest revision queued or saved in this session, or -1.
+  int revisionOf(String id) =>
+      _pending[id]?.revision ?? _savedRevisions[id] ?? -1;
+
   void enqueue(BoardDocument document) {
     final newest =
         _pending[document.id]?.revision ?? _savedRevisions[document.id] ?? -1;

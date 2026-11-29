@@ -2,16 +2,21 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' show DartPluginRegistrant;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:win32/win32.dart' show WindowsException;
 
+import 'background_sync.dart';
 import 'board_controller.dart';
 import 'canvas_viewport.dart';
+import 'cloud_settings.dart';
+import 'cloud_sync.dart';
 import 'color_picker.dart';
 import 'document.dart';
 import 'handwriting.dart';
@@ -24,13 +29,35 @@ Future<void> main() async {
     await windowManager.ensureInitialized();
     await windowManager.setPreventClose(true);
   }
-  runApp(MyApp(manageWindow: Platform.isWindows));
+  runApp(MyApp(manageWindow: Platform.isWindows, cloudSync: true));
+}
+
+/// Started by the Android upload job (BackgroundSync.kt) when the app process
+/// is gone: syncs without UI and reports the outcome.
+@pragma('vm:entry-point')
+Future<void> backgroundSyncMain() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  DartPluginRegistrant.ensureInitialized();
+  var outcome = BackgroundOutcome.retry;
+  try {
+    outcome = await runBackgroundSync(await DocumentStore.open());
+  } catch (error) {
+    debugPrint('Background sync failed: $error');
+  }
+  debugPrint('Background sync: ${outcome.name}');
+  await BackgroundSyncChannel.finished(outcome);
 }
 
 class MyApp extends StatefulWidget {
-  const MyApp({super.key, this.store, this.manageWindow = false});
+  const MyApp({
+    super.key,
+    this.store,
+    this.manageWindow = false,
+    this.cloudSync = false,
+  });
   final DocumentStore? store;
   final bool manageWindow;
+  final bool cloudSync;
   @override
   State<MyApp> createState() => _MyAppState();
 }
@@ -38,15 +65,23 @@ class MyApp extends StatefulWidget {
 class _MyAppState extends State<MyApp>
     with WidgetsBindingObserver, WindowListener {
   final _messenger = GlobalKey<ScaffoldMessengerState>();
+  final _navigator = GlobalKey<NavigatorState>();
   DocumentStore? _store;
   DocumentSaveQueue? _saveQueue;
+  CloudController? _cloud;
   List<BoardDocument> _documents = [];
   BoardDocument? _opened;
+
+  /// Bumped when the opened board is replaced by a version from the cloud.
+  int _generation = 0;
   Timer? _saveTimer;
   String? _loadError;
   bool _loading = true;
   bool _closing = false;
   bool _busy = false;
+
+  /// Whether the Android upload job was queued since the app last resumed.
+  bool _uploadJobQueued = false;
 
   @override
   void initState() {
@@ -62,6 +97,8 @@ class _MyAppState extends State<MyApp>
       _loadError = null;
     });
     try {
+      // A background upload job (Android) may still be using the files.
+      if (widget.cloudSync) await BackgroundSyncChannel.waitIdle();
       final store = widget.store ?? await DocumentStore.open();
       final documents = await store.loadAll();
       if (!mounted) return;
@@ -85,6 +122,7 @@ class _MyAppState extends State<MyApp>
           ),
         );
       }
+      if (widget.cloudSync && _cloud == null) await _startCloud(store);
     } on FileSystemException catch (error) {
       _startupFailed(error);
     } on FormatException catch (error) {
@@ -105,6 +143,69 @@ class _MyAppState extends State<MyApp>
     }
   }
 
+  Future<void> _startCloud(DocumentStore store) async {
+    final cloud = createCloudController(
+      store,
+      documents: () => _documents,
+      adopt: _adoptRemote,
+      flushLocal: _flush,
+      launch: (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
+    );
+    cloud.addListener(_cloudChanged);
+    _cloud = cloud;
+    BackgroundSyncChannel.handleRequests(_backgroundRequest);
+    try {
+      await cloud.load();
+    } on PlatformException catch (error) {
+      _showError('クラウド同期を開始できません: ${error.message}');
+    } on FileSystemException catch (error) {
+      _showError('クラウド同期を開始できません: ${error.message}');
+    }
+  }
+
+  void _cloudChanged() {
+    if (!mounted) return;
+    final copies = _cloud!.takeConflicts();
+    if (copies.isNotEmpty) {
+      _messenger.currentState?.showSnackBar(
+        SnackBar(
+          content: Text(
+            '別の端末でも編集されていたため、そちらの内容を別のボードとして保存しました: '
+            '${copies.join(', ')}',
+          ),
+          duration: const Duration(seconds: 10),
+        ),
+      );
+    }
+    setState(() {});
+  }
+
+  /// Stores a board received from the cloud and shows it in place of the
+  /// local copy (which the sync engine verified has no unsynced edits).
+  BoardDocument _adoptRemote(BoardDocument remote) {
+    final queue = _saveQueue!;
+    final known = _documents
+        .where((d) => d.id == remote.id)
+        .fold(queue.revisionOf(remote.id), (r, d) => math.max(r, d.revision));
+    final stored = BoardDocument(
+      id: remote.id,
+      name: remote.name,
+      pages: remote.pages,
+      updatedAt: remote.updatedAt,
+      revision: math.max(remote.revision, known + 1),
+    );
+    queue.enqueue(stored);
+    _documents = [..._documents.where((d) => d.id != stored.id), stored]
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    if (_opened?.id == stored.id) {
+      _opened = stored;
+      _generation++;
+    }
+    _scheduleFlush();
+    if (mounted) setState(() {});
+    return stored;
+  }
+
   void _showError(Object error) {
     _messenger.currentState?.showSnackBar(
       SnackBar(
@@ -117,12 +218,17 @@ class _MyAppState extends State<MyApp>
   void _changed(BoardDocument document) {
     _saveQueue!.enqueue(document);
     _documents = [document, ..._documents.where((d) => d.id != document.id)];
+    _scheduleFlush();
+    _cloud?.markChanged();
+    if (mounted) setState(() {});
+  }
+
+  void _scheduleFlush() {
     _saveTimer?.cancel();
     _saveTimer = Timer(
       const Duration(milliseconds: 600),
       () => unawaited(_flush()),
     );
-    if (mounted) setState(() {});
   }
 
   Future<bool> _flush() async {
@@ -130,9 +236,43 @@ class _MyAppState extends State<MyApp>
     return await _saveQueue?.flush() ?? true;
   }
 
+  /// Saves locally and uploads right away (the toolbar save button).
+  Future<bool> _saveNow() async {
+    if (!await _flush()) return false;
+    final cloud = _cloud;
+    if (cloud == null || !cloud.connected) return true;
+    final uploaded = await cloud.syncNow(pull: false);
+    if (!uploaded) _showError('クラウドに送信できません: ${cloud.lastError}');
+    return true;
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) unawaited(_flush());
+    if (state == AppLifecycleState.resumed) {
+      _uploadJobQueued = false;
+    } else {
+      unawaited(_flush());
+      // Android may kill the process at any moment once the app is hidden;
+      // the job finishes the upload (after reconnecting if offline) even then.
+      if (state != AppLifecycleState.inactive &&
+          !_uploadJobQueued &&
+          (_cloud?.connected ?? false)) {
+        _uploadJobQueued = true;
+        unawaited(BackgroundSyncChannel.schedule());
+      }
+    }
+    _cloud?.lifecycleChanged(state);
+  }
+
+  /// The Android upload job asks the running app to save and upload.
+  Future<BackgroundOutcome> _backgroundRequest() async {
+    final saved = await _flush();
+    final cloud = _cloud;
+    if (cloud == null || !cloud.connected) return BackgroundOutcome.done;
+    final uploaded = await cloud.syncNow(pull: false);
+    return (saved && uploaded) || cloud.needsReconnect
+        ? BackgroundOutcome.done
+        : BackgroundOutcome.retry;
   }
 
   @override
@@ -140,6 +280,9 @@ class _MyAppState extends State<MyApp>
     WidgetsBinding.instance.removeObserver(this);
     if (widget.manageWindow) windowManager.removeListener(this);
     _saveTimer?.cancel();
+    _cloud
+      ?..removeListener(_cloudChanged)
+      ..dispose();
     super.dispose();
   }
 
@@ -200,17 +343,88 @@ class _MyAppState extends State<MyApp>
     setState(() => _closing = true);
     FocusManager.instance.primaryFocus?.unfocus();
     await WidgetsBinding.instance.endOfFrame;
-    if (_store == null || await _flush()) {
-      await windowManager.destroy();
-    } else {
-      if (mounted) setState(() => _closing = false);
+    var exit = false;
+    try {
+      exit = _store == null || await _flush() && await _uploadBeforeExit();
+    } finally {
+      if (exit) {
+        await windowManager.destroy();
+      } else if (mounted) {
+        setState(() => _closing = false);
+      }
     }
+  }
+
+  /// Returns true when the app may exit: uploads pending changes (bounded by
+  /// a timeout) and, if that fails, lets the user retry, exit or keep working.
+  Future<bool> _uploadBeforeExit() async {
+    final cloud = _cloud;
+    if (cloud == null || !cloud.connected) return true;
+    while (true) {
+      final uploaded = await cloud
+          .syncNow(pull: false)
+          .timeout(const Duration(seconds: 20), onTimeout: () => false);
+      final context = _navigator.currentContext;
+      if (uploaded || !cloud.hasPendingUpload || context == null) return true;
+      if (!context.mounted) return true;
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('クラウドに送信できませんでした'),
+          content: Text(
+            '${cloud.lastError ?? '時間内に送信が完了しませんでした。'}\n\n'
+            '変更はこの端末に保存済みです。終了した場合は次回起動時に自動で送信されます。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop('cancel'),
+              child: const Text('アプリに戻る'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop('exit'),
+              child: const Text('このまま終了'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop('retry'),
+              child: const Text('再試行'),
+            ),
+          ],
+        ),
+      );
+      if (choice == 'exit') return true;
+      if (choice != 'retry') return false;
+    }
+  }
+
+  String get _saveLabel {
+    final queue = _saveQueue!;
+    if (queue.lastError != null) return '保存失敗 — 再試行';
+    if (queue.isSaving || queue.hasPending) return '保存中…';
+    final cloud = _cloud;
+    if (cloud == null || !cloud.connected) return '保存済み';
+    if (cloud.busy) return 'クラウドと同期中…';
+    if (cloud.lastError != null) return '保存済み（クラウド未同期）';
+    if (cloud.hasPendingUpload) return '保存済み（クラウド送信待ち）';
+    return 'クラウド同期済み';
+  }
+
+  void _openSettings() {
+    final context = _navigator.currentContext;
+    if (context == null || _store == null) return;
+    unawaited(
+      showCloudSettings(
+        context,
+        cloud: _cloud,
+        localPath: _store!.directory.path,
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     title: 'IdeaBoard',
+    navigatorKey: _navigator,
     scaffoldMessengerKey: _messenger,
     theme: ThemeData(
       useMaterial3: true,
@@ -267,23 +481,22 @@ class _MyAppState extends State<MyApp>
             documents: _documents,
             onNew: _busy || _closing ? null : _newBoard,
             onImport: _busy || _closing ? null : _importBoard,
+            onSettings: _openSettings,
+            cloudProvider: _cloud?.provider?.label,
+            cloudError: _cloud?.lastError != null,
             onOpen: (d) {
               if (!_busy && !_closing) setState(() => _opened = d);
             },
           )
         : CanvasPage(
-            key: ValueKey(_opened!.id),
+            key: ValueKey('${_opened!.id}#$_generation'),
             document: _opened!,
             enabled: !_closing,
             onChanged: _changed,
             onError: _showError,
-            saveLabel: _saveQueue!.lastError != null
-                ? '保存失敗 — 再試行'
-                : _saveQueue!.isSaving || _saveQueue!.hasPending
-                ? '保存中…'
-                : '保存済み',
+            saveLabel: _saveLabel,
             saveFailed: _saveQueue!.lastError != null,
-            onSave: _flush,
+            onSave: _saveNow,
             onBack: () async {
               if (await _flush() && mounted) setState(() => _opened = null);
             },
@@ -298,11 +511,17 @@ class HomePage extends StatelessWidget {
     required this.onNew,
     required this.onImport,
     required this.onOpen,
+    this.onSettings,
+    this.cloudProvider,
+    this.cloudError = false,
   });
   final List<BoardDocument> documents;
   final VoidCallback? onNew;
   final VoidCallback? onImport;
   final ValueChanged<BoardDocument> onOpen;
+  final VoidCallback? onSettings;
+  final String? cloudProvider;
+  final bool cloudError;
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -315,6 +534,21 @@ class HomePage extends StatelessWidget {
         ],
       ),
       actions: [
+        if (onSettings != null)
+          IconButton(
+            tooltip: cloudProvider == null
+                ? '保存先とクラウド同期'
+                : '$cloudProvider と同期中',
+            onPressed: onSettings,
+            icon: Icon(
+              cloudProvider == null
+                  ? Icons.cloud_outlined
+                  : cloudError
+                  ? Icons.cloud_off
+                  : Icons.cloud_done_outlined,
+              color: cloudError ? Colors.red : null,
+            ),
+          ),
         IconButton(
           tooltip: 'JSONを読み込む',
           onPressed: onImport,
@@ -371,9 +605,9 @@ class HomePage extends StatelessWidget {
               ),
             ),
             if (documents.isEmpty)
-              const SliverToBoxAdapter(
+              SliverToBoxAdapter(
                 child: Padding(
-                  padding: EdgeInsets.all(48),
+                  padding: const EdgeInsets.all(48),
                   child: Column(
                     children: [
                       Icon(
@@ -384,7 +618,11 @@ class HomePage extends StatelessWidget {
                       SizedBox(height: 20),
                       Text('最初のアイデアから始めましょう。'),
                       SizedBox(height: 8),
-                      Text('ボードはこの端末に自動保存されます。'),
+                      Text(
+                        cloudProvider == null
+                            ? 'ボードはこの端末に自動保存されます。'
+                            : 'ボードはこの端末に自動保存され、$cloudProvider と同期されます。',
+                      ),
                     ],
                   ),
                 ),

@@ -93,6 +93,9 @@ bool FlutterWindow::OnCreate() {
           // The reply must be sent on the platform thread.
           if (!PostMessage(hwnd, kRecognitionDone, 0,
                            reinterpret_cast<LPARAM>(job))) {
+            // The window is gone (app exiting): the engine may already be
+            // destroyed, so the reply must not be sent or destructed.
+            job->result.release();
             delete job;
           }
         }).detach();
@@ -127,7 +130,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (message == kRecognitionDone) {
     std::unique_ptr<RecognitionJob> job(
         reinterpret_cast<RecognitionJob*>(lparam));
-    if (!job->ok) {
+    if (!flutter_controller_) {
+      // The engine is shut down; replying would touch a dead messenger.
+      job->result.release();
+    } else if (!job->ok) {
       job->result->Error("recognition_failed", job->error);
     } else {
       flutter::EncodableList segments;
