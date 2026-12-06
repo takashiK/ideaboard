@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:http/http.dart' as http;
 
 import 'ai_service.dart';
@@ -5,7 +8,7 @@ import 'remote_ai_service.dart';
 
 export 'remote_ai_service.dart' show AIServiceException;
 
-class GeminiAIService extends RemoteAIService {
+class GeminiAIService extends RemoteAIService implements AudioTranscriber {
   GeminiAIService({
     required this.apiKey,
     this.model = defaultModel,
@@ -69,6 +72,39 @@ class GeminiAIService extends RemoteAIService {
   }
 
   @override
+  Future<String> transcribe(
+    Uint8List audio, {
+    required String mimeType,
+    required AICancellation cancellation,
+  }) async {
+    _checkSettings();
+    final envelope = await postJson(
+      client,
+      Uri.parse('$_base/models/$model:generateContent'),
+      {'x-goog-api-key': apiKey},
+      {
+        'contents': [
+          {
+            'role': 'user',
+            'parts': [
+              {'text': RemoteAIService.transcriptionPrompt},
+              {
+                'inline_data': {
+                  'mime_type': mimeType,
+                  'data': base64Encode(audio),
+                },
+              },
+            ],
+          },
+        ],
+      },
+      cancellation,
+      timeout,
+    );
+    return _text(envelope).trim();
+  }
+
+  @override
   Future<String> generate(
     String prompt,
     AICancellation cancellation, {
@@ -104,6 +140,10 @@ class GeminiAIService extends RemoteAIService {
       cancellation,
       timeout,
     );
+    return _text(envelope);
+  }
+
+  String _text(Map<String, dynamic> envelope) {
     final candidates = envelope['candidates'];
     if (candidates is! List || candidates.isEmpty) {
       throw const AIServiceException('AIから回答がありません。依頼内容を短くして再試行してください。');

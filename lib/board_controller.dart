@@ -38,11 +38,37 @@ class BoardController extends ChangeNotifier {
     return layer != null && layer.visible && !layer.locked;
   }
 
+  /// Layer chosen as the drawing target on each page (session state; not
+  /// saved, so switching layers never counts as an edit).
+  final Map<String, String> _chosenLayers = {};
+
+  /// Layer that new ink and shapes go to: the chosen one while it is visible
+  /// and unlocked, otherwise the topmost such layer.
   String? get activeLayerId {
+    final chosen = _layers[_chosenLayers[_pageId]];
+    if (chosen != null &&
+        chosen.id != handwritingLayerId &&
+        chosen.visible &&
+        !chosen.locked) {
+      return chosen.id;
+    }
     for (final layer in page.layers.reversed) {
       if (layer.visible && !layer.locked) return layer.id;
     }
     return null;
+  }
+
+  /// Makes [id] the drawing target of the current page. Returns false when
+  /// the layer is hidden or locked: it becomes the target once it is shown
+  /// and unlocked, until then ink goes to the topmost drawable layer.
+  bool setActiveLayer(String id) {
+    final layer = _layers[id];
+    if (layer == null || id == handwritingLayerId) {
+      throw StateError('このレイヤーには描画できません。');
+    }
+    _chosenLayers[_pageId] = id;
+    notifyListeners();
+    return layer.visible && !layer.locked;
   }
 
   void _reindex() {
@@ -445,7 +471,11 @@ class BoardController extends ChangeNotifier {
 
   /// Replaces handwritten [strokeIds] by [text]. The ink is kept as the
   /// recognition source on a hidden, locked layer so it can be restored.
-  void convertHandwriting(List<String> strokeIds, BoardObject text) {
+  void convertHandwriting(
+    List<String> strokeIds,
+    BoardObject text, {
+    bool select = true,
+  }) {
     if (strokeIds.isEmpty) throw StateError('変換する手書きがありません。');
     final strokes = <String>{};
     for (final id in strokeIds) {
@@ -489,7 +519,7 @@ class BoardController extends ChangeNotifier {
         ),
       ),
     );
-    select({result.id});
+    if (select) this.select({result.id});
   }
 
   /// Undoes a handwriting or AI conversion: the original ink returns to the
@@ -595,13 +625,85 @@ class BoardController extends ChangeNotifier {
     switchPage(next.id);
   }
 
+  /// Deletes page [id] (undoable). The last page cannot be deleted. When the
+  /// current page goes, its neighbour is shown.
+  void deletePage(String id) {
+    final pages = document.pages;
+    final at = pages.indexWhere((p) => p.id == id);
+    if (at < 0) throw StateError('Unknown page');
+    if (pages.length < 2) throw StateError('最後のページは削除できません。');
+    if (id == _pageId) {
+      _pageId = pages[at > 0 ? at - 1 : 1].id;
+      selection.clear();
+    }
+    _chosenLayers.remove(id);
+    commit(document.copyWith(pages: [...pages]..removeAt(at)));
+  }
+
   void addLayer() {
+    final layer = BoardLayer(newId(), 'レイヤー ${page.layers.length + 1}');
+    _chosenLayers[_pageId] = layer.id;
+    commit(withPage(page.copyWith(layers: [...page.layers, layer])));
+  }
+
+  /// Deletes layer [id] of the current page with its objects (undoable).
+  /// References to them from other layers (connectors, sources, group
+  /// members) are dropped, as are hidden handwriting originals that only the
+  /// deleted objects were made from.
+  void deleteLayer(String id) {
+    final layer = _layers[id];
+    if (layer == null) throw StateError('Unknown layer');
+    if (id == handwritingLayerId) {
+      throw StateError('手書き原本のレイヤーは削除できません。');
+    }
+    if (layer.locked) throw StateError('ロック中のレイヤーは削除できません。');
+    if (!page.layers.any((l) => l.id != id && l.id != handwritingLayerId)) {
+      throw StateError('最後のレイヤーは削除できません。');
+    }
+    final removed = {
+      for (final o in page.objects)
+        if (o.layerId == id) o.id,
+    };
+    removed.addAll(
+      _orphanedSources(
+        page.objects.where((o) => !removed.contains(o.id)).toList(),
+        [
+          for (final o in page.objects)
+            if (removed.contains(o.id)) ...o.sourceIds,
+        ],
+      ),
+    );
+    final objects = [
+      for (final o in page.objects)
+        if (!removed.contains(o.id))
+          [
+                ...o.sourceIds,
+                ...o.childIds,
+                o.startId,
+                o.endId,
+              ].any(removed.contains)
+              ? o.copyWith(
+                  sourceIds: [
+                    for (final s in o.sourceIds)
+                      if (!removed.contains(s)) s,
+                  ],
+                  childIds: [
+                    for (final c in o.childIds)
+                      if (!removed.contains(c)) c,
+                  ],
+                  startId: removed.contains(o.startId) ? null : o.startId,
+                  endId: removed.contains(o.endId) ? null : o.endId,
+                )
+              : o,
+    ];
+    if (_chosenLayers[_pageId] == id) _chosenLayers.remove(_pageId);
     commit(
       withPage(
         page.copyWith(
+          objects: objects,
           layers: [
-            ...page.layers,
-            BoardLayer(newId(), 'レイヤー ${page.layers.length + 1}'),
+            for (final l in page.layers)
+              if (l.id != id) l,
           ],
         ),
       ),

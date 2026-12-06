@@ -245,6 +245,60 @@ void main() {
     expect(hitTestObject(reverse, const Offset(90, 90), 3), false);
   });
 
+  test('Marquee and clicks follow a diagonal, not its bounding box', () {
+    final diagonal = BoardObject(
+      id: 'd',
+      kind: ObjectKind.stroke,
+      bounds: const Rect.fromLTWH(0, 0, 400, 400),
+      width: 8,
+      points: [const InkPoint(Offset.zero), const InkPoint(Offset(400, 400))],
+    );
+    // Empty corners of the bounding box.
+    expect(
+      objectTouchesRect(diagonal, const Rect.fromLTWH(300, 20, 80, 80)),
+      isFalse,
+    );
+    expect(
+      objectTouchesRect(diagonal, const Rect.fromLTWH(20, 300, 80, 80)),
+      isFalse,
+    );
+    // Crossing the ink, or just reaching its visible edge.
+    expect(
+      objectTouchesRect(diagonal, const Rect.fromLTWH(150, 100, 20, 200)),
+      isTrue,
+    );
+    expect(
+      objectTouchesRect(diagonal, const Rect.fromLTWH(203, 197, 10, 2)),
+      isTrue,
+    );
+    // Clicks reach the visible edge (half the width) plus the tolerance.
+    expect(hitTestObject(diagonal, const Offset(204, 196), 3), true);
+    expect(hitTestObject(diagonal, const Offset(206.5, 193.5), 3), false);
+    final arrow = BoardObject(
+      id: 'a',
+      kind: ObjectKind.shape,
+      shape: ShapeKind.arrow,
+      bounds: const Rect.fromLTWH(0, 0, 200, 200),
+      width: 2,
+      endHead: ArrowHead.arrow,
+      points: [const InkPoint(Offset.zero), const InkPoint(Offset(200, 200))],
+    );
+    // The arrowhead wings are selectable.
+    expect(hitTestObject(arrow, const Offset(198, 192), 2), isTrue);
+    expect(
+      objectTouchesRect(
+        BoardObject(
+          id: 'e',
+          kind: ObjectKind.shape,
+          shape: ShapeKind.ellipse,
+          bounds: const Rect.fromLTWH(0, 0, 200, 200),
+        ),
+        const Rect.fromLTWH(0, 0, 25, 25),
+      ),
+      isFalse,
+    );
+  });
+
   test('Multi-object move and delete are atomic; redo increments revision', () {
     final controller = BoardController(BoardDocument.empty());
     addTearDown(controller.dispose);
@@ -490,10 +544,15 @@ void main() {
     board.select({'b'});
     board.moveSelection(const Offset(100, 0));
     var moved = board.index['line']!;
-    expect(lineControlPoints(moved).last.dx, closeTo(400, 0.5));
+    // The arrowhead touches the outer edge of the target's outline.
+    final edge = 400 - box('b', 0).width / 2;
+    expect(lineControlPoints(moved).last.dx, closeTo(edge, 0.5));
     expect(lineControlPoints(moved).first.dx, closeTo(100, 0.5));
     board.undo();
-    expect(lineControlPoints(board.index['line']!).last.dx, closeTo(300, 0.5));
+    expect(
+      lineControlPoints(board.index['line']!).last.dx,
+      closeTo(edge - 100, 0.5),
+    );
     board.select({'b'});
     board.deleteSelection();
     moved = board.index['line']!;
@@ -569,6 +628,125 @@ void main() {
       ['会議AI plan', '会儀AI plan', '会議AI p1an'],
     );
     expect(combineSegments([[], []]), isEmpty);
+  });
+
+  test('Pages can be deleted (undoably) but never the last one', () {
+    final board = BoardController(BoardDocument.empty());
+    addTearDown(board.dispose);
+    final first = board.page.id;
+    expect(() => board.deletePage(first), throwsStateError);
+    board.addPage();
+    final second = board.page.id;
+    board.addObjects([rectangle('r')]);
+    board.deletePage(second);
+    expect(board.document.pages.map((p) => p.id), [first]);
+    expect(board.page.id, first);
+    expect(board.selection, isEmpty);
+    board.undo();
+    expect(board.document.pages.map((p) => p.id), [first, second]);
+    board.switchPage(second);
+    expect(board.index['r'], isNotNull);
+  });
+
+  test('Tapped layer becomes the drawing target; new layers too', () {
+    final board = BoardController(BoardDocument.empty());
+    addTearDown(board.dispose);
+    board.addLayer();
+    final added = board.page.layers.last.id;
+    expect(board.activeLayerId, added);
+    expect(board.setActiveLayer('ink'), isTrue);
+    expect(board.activeLayerId, 'ink');
+    board.updateLayer(board.page.layers.first.copyWith(locked: true));
+    // A locked choice falls back to the topmost drawable layer...
+    expect(board.activeLayerId, added);
+    expect(board.setActiveLayer('ink'), isFalse);
+    board.updateLayer(board.page.layers.first.copyWith(locked: false));
+    // ...and is the target again once unlocked.
+    expect(board.activeLayerId, 'ink');
+    expect(
+      () => board.setActiveLayer(BoardController.handwritingLayerId),
+      throwsStateError,
+    );
+  });
+
+  test('Deleting a layer removes its objects and dangling references', () {
+    final board = BoardController(BoardDocument.empty());
+    addTearDown(board.dispose);
+    board.addLayer();
+    final top = board.page.layers.last.id;
+    final ink = strokeFromWorld(
+      BoardObject(
+        id: 'tmp',
+        kind: ObjectKind.stroke,
+        layerId: top,
+        bounds: Rect.zero,
+      ),
+      const [InkPoint(Offset(0, 0)), InkPoint(Offset(40, 10))],
+      'ink1',
+    );
+    board.addObjects([
+      rectangle('kept'),
+      rectangle('gone', layer: top, x: 300),
+      ink,
+      withLinePoints(
+        BoardObject(
+          id: 'link',
+          kind: ObjectKind.shape,
+          shape: ShapeKind.line,
+          bounds: Rect.zero,
+          startId: 'kept',
+          endId: 'gone',
+        ),
+        const [Offset(110, 50), Offset(300, 50)],
+      ),
+    ]);
+    board.convertHandwriting(
+      ['ink1'],
+      BoardObject(
+        id: 'text',
+        kind: ObjectKind.text,
+        layerId: top,
+        text: 'memo',
+        bounds: const Rect.fromLTWH(0, 0, 60, 20),
+      ),
+    );
+    expect(board.index['ink1']!.layerId, BoardController.handwritingLayerId);
+    expect(
+      () => board.deleteLayer(BoardController.handwritingLayerId),
+      throwsStateError,
+    );
+    board.deleteLayer(top);
+    expect(board.page.layers.map((l) => l.id), [
+      BoardController.handwritingLayerId,
+      'ink',
+    ]);
+    expect(board.index['gone'], isNull);
+    expect(board.index['text'], isNull);
+    // The hidden original of the deleted text goes with it.
+    expect(board.index['ink1'], isNull);
+    expect(board.index['link']!.startId, 'kept');
+    expect(board.index['link']!.endId, isNull);
+    expect(() => board.deleteLayer('ink'), throwsStateError);
+    board.undo();
+    expect(board.index['gone'], isNotNull);
+    expect(board.index['link']!.endId, 'gone');
+  });
+
+  test('Deleting a board moves its files to trash', () async {
+    final directory = await Directory.systemTemp.createTemp('ideaboard-del-');
+    addTearDown(() => directory.delete(recursive: true));
+    final store = DocumentStore(directory);
+    final doomed = BoardDocument.empty();
+    final other = BoardDocument.empty().copyWith(name: 'other');
+    await store.save(doomed);
+    await store.save(other);
+    await store.delete(doomed.id);
+    expect((await store.loadAll()).map((d) => d.id), [other.id]);
+    final trash = await Directory(
+      '${directory.path}${Platform.pathSeparator}trash',
+    ).list().toList();
+    expect(trash, hasLength(1));
+    expect(trash.single.path, endsWith('-${doomed.id}.json'));
   });
 }
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -375,5 +376,27 @@ void main() {
         ),
       ),
     );
+  });
+  test('transcribe uploads the memo as multipart m4a and reads text', () async {
+    late http.Request sent;
+    final service = OpenAIAIService(
+      apiKey: 'test-key',
+      client: MockClient((request) async {
+        sent = request;
+        return http.Response(jsonEncode({'text': ' hello memo '}), 200);
+      }),
+    );
+    final text = await service.transcribe(
+      Uint8List.fromList([1, 2, 3, 4]),
+      mimeType: 'audio/mp4',
+      cancellation: AICancellation(),
+    );
+    expect(text, 'hello memo');
+    expect(sent.url.path, '/v1/audio/transcriptions');
+    expect(sent.headers['authorization'], 'Bearer test-key');
+    expect(sent.headers['content-type'], startsWith('multipart/form-data'));
+    final body = latin1.decode(sent.bodyBytes);
+    expect(body, contains('filename="memo.m4a"'));
+    expect(body, contains(OpenAIAIService.transcriptionModel));
   });
 }

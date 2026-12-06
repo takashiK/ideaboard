@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -320,5 +321,40 @@ void main() {
     expect(monitor.latest('gemini', 'other-model'), isNull);
     now = now.add(AIHealthMonitor.window + const Duration(minutes: 1));
     expect(monitor.latest('gemini', 'gemini-3.8-flash'), isNull);
+  });
+  test('transcribe sends inline audio and returns the transcript', () async {
+    late Map<String, dynamic> body;
+    final service = GeminiAIService(
+      apiKey: 'test-key',
+      client: MockClient((request) async {
+        body = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(request.url.path, endsWith('gemini-3.8-flash:generateContent'));
+        return http.Response(
+          jsonEncode({
+            'candidates': [
+              {
+                'content': {
+                  'parts': [
+                    {'text': 'hello memo\n'},
+                  ],
+                },
+              },
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    final text = await service.transcribe(
+      Uint8List.fromList([1, 2, 3]),
+      mimeType: 'audio/mp4',
+      cancellation: AICancellation(),
+    );
+    expect(text, 'hello memo');
+    final parts = (body['contents'] as List).single['parts'] as List;
+    expect(parts.last['inline_data'], {
+      'mime_type': 'audio/mp4',
+      'data': base64Encode([1, 2, 3]),
+    });
   });
 }

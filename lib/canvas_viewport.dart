@@ -49,6 +49,8 @@ class CanvasViewport extends StatefulWidget {
     this.eraserMode = EraserMode.partial,
     this.snap = false,
     this.onStroke,
+    this.onPenStroke,
+    this.onSecondaryTap,
     this.enabled = true,
   });
   final bool enabled;
@@ -68,6 +70,13 @@ class CanvasViewport extends StatefulWidget {
 
   /// Notified of every stroke drawn with the handwriting tool.
   final ValueChanged<BoardObject>? onStroke;
+
+  /// Notified of every stroke drawn with the pen tool (shape suggestions).
+  final ValueChanged<BoardObject>? onPenStroke;
+
+  /// A tap with the pen's barrel button or the right mouse button. Such
+  /// gestures never draw or select.
+  final VoidCallback? onSecondaryTap;
 
   @override
   State<CanvasViewport> createState() => _CanvasViewportState();
@@ -91,6 +100,8 @@ class _CanvasViewportState extends State<CanvasViewport> {
   Offset? _start;
   Offset? _end;
   bool _panning = false;
+  bool _secondary = false;
+  Offset? _secondaryStart;
   bool _space = false;
   bool _marquee = false;
   _Drag _drag = _Drag.none;
@@ -144,6 +155,8 @@ class _CanvasViewportState extends State<CanvasViewport> {
     _pieces.clear();
     _eraserLast = null;
     _panning = false;
+    _secondary = false;
+    _secondaryStart = null;
     _marquee = false;
     _drag = _Drag.none;
     _handle = -1;
@@ -329,6 +342,14 @@ class _CanvasViewportState extends State<CanvasViewport> {
     }
     if (_pointer != null) return;
     _pointer = event.pointer;
+    // kSecondaryButton is both the right mouse button and the stylus barrel
+    // button (kPrimaryStylusButton).
+    if (event.kind != PointerDeviceKind.touch &&
+        event.buttons & kSecondaryButton != 0) {
+      _secondary = true;
+      _secondaryStart = event.localPosition;
+      return;
+    }
     _gestureTool = widget.tool;
     _start = view.toWorld(event.localPosition);
     _end = _start;
@@ -455,6 +476,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
       _touches[event.pointer] = event.localPosition;
     }
     if (event.pointer != _pointer) return;
+    if (_secondary) return;
     if (_panning) {
       view.translation += event.localDelta;
       setState(() {});
@@ -579,6 +601,12 @@ class _CanvasViewportState extends State<CanvasViewport> {
   void _up(PointerUpEvent event) {
     _touches.remove(event.pointer);
     if (event.pointer != _pointer) return;
+    if (_secondary) {
+      final tap = (event.localPosition - _secondaryStart!).distance < 16;
+      setState(_cancel);
+      if (tap) widget.onSecondaryTap?.call();
+      return;
+    }
     if (!_panning && _start != null) {
       _end = view.toWorld(event.localPosition);
       try {
@@ -603,6 +631,8 @@ class _CanvasViewportState extends State<CanvasViewport> {
             board.addObjects([stroke], select: false);
             if (_gestureTool == BoardTool.handwriting) {
               widget.onStroke?.call(stroke);
+            } else {
+              widget.onPenStroke?.call(stroke);
             }
           case BoardTool.shape:
             if (board.activeLayerId == null) {
@@ -625,7 +655,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
               final rect = Rect.fromPoints(_start!, _end!);
               final ids = board.index
                   .queryObjects(rect)
-                  .where((o) => o.bounds.inflate(1).overlaps(rect))
+                  .where((o) => objectTouchesRect(o, rect))
                   .map((o) => o.id)
                   .toSet();
               board.select({if (_shift) ..._baseSelection, ...ids});
@@ -1158,7 +1188,7 @@ class BoardPainter extends CustomPainter {
           _paintLine(canvas, object);
           return;
         }
-        final path = shapePath(object.shape, b);
+        final path = objectShapePath(object);
         if (path == null) return;
         if (object.fillColor != null) {
           canvas.drawPath(path, Paint()..color = Color(object.fillColor!));
@@ -1199,8 +1229,39 @@ class BoardPainter extends CustomPainter {
         } else {
           canvas.drawRect(b, Paint()..color = const Color(0xffe4e7f0));
         }
-      case ObjectKind.group:
       case ObjectKind.audio:
+        final card = RRect.fromRectAndRadius(b, const Radius.circular(12));
+        canvas.drawRRect(
+          card,
+          Paint()..color = Color(object.fillColor ?? 0xffeef0ff),
+        );
+        canvas.drawRRect(card, _strokePaint(object));
+        final radius = math.min(16.0, b.height / 2 - 6);
+        if (radius > 4) {
+          final c = Offset(b.left + 12 + radius, b.center.dy);
+          canvas.drawCircle(c, radius, Paint()..color = Color(object.color));
+          final s = radius * 0.45;
+          canvas.drawPath(
+            Path()..addPolygon([
+              c + Offset(-s * 0.7, -s),
+              c + Offset(s, 0),
+              c + Offset(-s * 0.7, s),
+            ], true),
+            Paint()..color = const Color(0xffffffff),
+          );
+          canvas.save();
+          canvas.clipRect(b);
+          _paintText(
+            canvas,
+            object.text,
+            Rect.fromLTRB(c.dx + radius + 8, b.top, b.right - 8, b.bottom),
+            object.textColor,
+            14,
+            center: true,
+          );
+          canvas.restore();
+        }
+      case ObjectKind.group:
       case ObjectKind.aiResult:
         canvas.drawRect(b, _strokePaint(object));
     }

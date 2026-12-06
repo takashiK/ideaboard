@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'board_controller.dart';
 import 'document.dart';
@@ -35,6 +36,19 @@ class AIRequest {
 abstract interface class AIService {
   AIProvider get provider;
   Future<AIProposal> propose(AIRequest request, AICancellation cancellation);
+}
+
+/// Speech-to-text for a single, explicitly chosen voice memo.
+abstract interface class AudioTranscriber {
+  String get displayName;
+
+  /// Returns the transcript (possibly empty when nothing was said).
+  Future<String> transcribe(
+    Uint8List audio, {
+    required String mimeType,
+    required AICancellation cancellation,
+  });
+  void close();
 }
 
 enum AIOperationKind { create, update }

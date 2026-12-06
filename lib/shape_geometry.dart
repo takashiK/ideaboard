@@ -211,6 +211,42 @@ BoardObject withLinePoints(BoardObject object, List<Offset> world) {
   );
 }
 
+/// Outline of a closed shape [object] laid out in [box] (default: its
+/// bounds). Unlike [shapePath], honours free triangle vertices.
+Path? objectShapePath(BoardObject object, [Rect? box]) {
+  final vertices = freeVertices(object, box);
+  if (vertices != null) return Path()..addPolygon(vertices, true);
+  return shapePath(object.shape, box ?? object.bounds);
+}
+
+/// World vertices of a free triangle or parallelogram, or null for the
+/// standard templates. The vertices are stored in [BoardObject.points] and
+/// are always mapped onto [box] by their own extent, so they follow resizing
+/// exactly.
+List<Offset>? freeVertices(BoardObject object, [Rect? box]) {
+  final count = switch (object.shape) {
+    ShapeKind.triangle => 3,
+    ShapeKind.parallelogram => 4,
+    _ => 0,
+  };
+  if (object.kind != ObjectKind.shape ||
+      count == 0 ||
+      object.points.length != count) {
+    return null;
+  }
+  final b = box ?? object.bounds;
+  final source = pointsBounds(object.points.map((p) => p.position));
+  double along(double v, double start, double extent) =>
+      extent <= 0 ? 0.5 : (v - start) / extent;
+  return [
+    for (final p in object.points)
+      Offset(
+        b.left + along(p.position.dx, source.left, source.width) * b.width,
+        b.top + along(p.position.dy, source.top, source.height) * b.height,
+      ),
+  ];
+}
+
 /// Geometry of closed shapes. Returns null for lines.
 Path? shapePath(ShapeKind shape, Rect b) {
   final l = b.left, t = b.top, r = b.right, btm = b.bottom;
@@ -442,6 +478,15 @@ Rect labelRect(BoardObject object) {
         b.bottom,
       ).deflate(6);
     case ShapeKind.triangle:
+      final vertices = freeVertices(object);
+      if (vertices != null) {
+        final centroid = (vertices[0] + vertices[1] + vertices[2]) / 3;
+        return Rect.fromCenter(
+          center: centroid,
+          width: b.width * 0.5,
+          height: b.height * 0.35,
+        ).intersect(b);
+      }
       return Rect.fromLTRB(
         b.left + b.width * 0.2,
         b.top + b.height * 0.4,
@@ -619,37 +664,158 @@ bool hitTestObject(BoardObject object, Offset point, double tolerance) {
     return false;
   }
   final b = object.bounds;
+  // Ink is hit within the tolerance of its visible edge (half the width).
+  final edge = tolerance + object.width / 2;
   if (object.kind == ObjectKind.stroke) {
     return distanceToPolyline(point, [
           for (final p in object.points) b.topLeft + p.position,
         ]) <=
-        reach;
+        edge;
   }
   if (isLineObject(object)) {
-    return distanceToPolyline(point, linePolyline(object)) <= reach;
+    final polyline = linePolyline(object);
+    if (distanceToPolyline(point, polyline) <= edge) return true;
+    // Arrowheads are wider than the shaft.
+    final size = arrowHeadSize(object.width);
+    for (final (head, tip, from) in [
+      (
+        object.startHead,
+        polyline.first,
+        polyline.length > 1 ? polyline[1] : polyline.first,
+      ),
+      (
+        object.endHead,
+        polyline.last,
+        polyline.length > 1 ? polyline[polyline.length - 2] : polyline.last,
+      ),
+    ]) {
+      final length = (tip - from).distance;
+      if (head == ArrowHead.none || length == 0) continue;
+      final back = tip - (tip - from) / length * size * 1.2;
+      if (distanceToSegment(point, tip, back) <= size * 0.5 + tolerance) {
+        return true;
+      }
+    }
+    return false;
   }
   if (object.kind == ObjectKind.shape) {
-    final path = shapePath(object.shape, b.inflate(reach / 2));
+    final path = objectShapePath(object, b.inflate(reach / 2));
     return path == null || path.contains(point);
   }
   return b.inflate(tolerance).contains(point);
 }
 
+/// Whether segment [a]–[b] has any part inside [rect] (Liang–Barsky).
+bool segmentTouchesRect(Offset a, Offset b, Rect rect) {
+  final d = b - a;
+  var t0 = 0.0, t1 = 1.0;
+  for (final (p, q) in [
+    (-d.dx, a.dx - rect.left),
+    (d.dx, rect.right - a.dx),
+    (-d.dy, a.dy - rect.top),
+    (d.dy, rect.bottom - a.dy),
+  ]) {
+    if (p == 0) {
+      if (q < 0) return false;
+    } else {
+      final t = q / p;
+      if (p < 0) {
+        if (t > t1) return false;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return false;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return true;
+}
+
+bool _polylineTouchesRect(List<Offset> points, Rect rect) {
+  if (points.length == 1) return segmentTouchesRect(points[0], points[0], rect);
+  for (var i = 1; i < points.length; i++) {
+    if (segmentTouchesRect(points[i - 1], points[i], rect)) return true;
+  }
+  return false;
+}
+
+/// Whether the drawn geometry of [object] touches [rect] (marquee
+/// selection). Strokes, lines and shape outlines are tested by their actual
+/// segments, so the empty corners of a diagonal's bounding box do not count.
+bool objectTouchesRect(BoardObject object, Rect rect) {
+  final b = object.bounds;
+  final pad = object.width / 2;
+  final head = isLineObject(object) ? arrowHeadSize(object.width) * 0.6 : 0.0;
+  if (!b.inflate(pad + head + 1).overlaps(rect)) return false;
+  if (rect.inflate(pad + head + 1).contains(b.topLeft) &&
+      rect.inflate(pad + head + 1).contains(b.bottomRight)) {
+    return true;
+  }
+  final area = rect.inflate(pad);
+  if (object.kind == ObjectKind.stroke && object.points.isNotEmpty) {
+    return _polylineTouchesRect([
+      for (final p in object.points) b.topLeft + p.position,
+    ], area);
+  }
+  if (isLineObject(object)) {
+    final polyline = linePolyline(object);
+    if (_polylineTouchesRect(polyline, area)) return true;
+    if (object.startHead == ArrowHead.none &&
+        object.endHead == ArrowHead.none) {
+      return false;
+    }
+    final size = arrowHeadSize(object.width);
+    return (object.startHead != ArrowHead.none &&
+            rect.inflate(size * 0.6).contains(polyline.first)) ||
+        (object.endHead != ArrowHead.none &&
+            rect.inflate(size * 0.6).contains(polyline.last));
+  }
+  if (object.kind == ObjectKind.shape) {
+    final path = objectShapePath(object);
+    if (path == null) return true;
+    // A marquee inside the shape selects it, like a click does.
+    if (path.contains(rect.center)) return true;
+    for (final metric in path.computeMetrics()) {
+      final step = math.max(1.0, metric.length / 400);
+      final outline = <Offset>[
+        for (var d = 0.0; d < metric.length; d += step)
+          ?metric.getTangentForOffset(d)?.position,
+        ?metric.getTangentForOffset(metric.length)?.position,
+      ];
+      if (outline.isNotEmpty && _polylineTouchesRect(outline, area)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
 /// Point on the outline of [target] in the direction of [toward]
-/// (connector glue). Elbow lines glue to side midpoints instead.
-Offset attachPoint(BoardObject target, Offset toward, {bool elbow = false}) {
+/// (connector glue). Elbow lines glue to side midpoints instead. [gap] moves
+/// the point outward, e.g. so an arrow tip touches the outline's outer edge.
+Offset attachPoint(
+  BoardObject target,
+  Offset toward, {
+  bool elbow = false,
+  double gap = 0,
+}) {
   final b = target.bounds;
   final center = b.center;
   final delta = toward - center;
   if (elbow) {
     if (delta.dx.abs() * b.height >= delta.dy.abs() * b.width) {
-      return delta.dx >= 0 ? b.centerRight : b.centerLeft;
+      return delta.dx >= 0
+          ? b.centerRight + Offset(gap, 0)
+          : b.centerLeft - Offset(gap, 0);
     }
-    return delta.dy >= 0 ? b.bottomCenter : b.topCenter;
+    return delta.dy >= 0
+        ? b.bottomCenter + Offset(0, gap)
+        : b.topCenter - Offset(0, gap);
   }
   if (delta.distance < 1e-6) return center;
   final path = target.kind == ObjectKind.shape
-      ? shapePath(target.shape, b) ?? (Path()..addRect(b))
+      ? objectShapePath(target) ?? (Path()..addRect(b))
       : (Path()..addRect(b));
   final direction = delta / delta.distance;
   var inside = 0.0;
@@ -663,7 +829,14 @@ Offset attachPoint(BoardObject target, Offset toward, {bool elbow = false}) {
       outside = mid;
     }
   }
-  return center + direction * outside;
+  return center + direction * (outside + gap);
+}
+
+/// How far an end with [head] stays outside [target] so that the head
+/// touches the outline instead of covering it.
+double _headGap(BoardObject line, BoardObject target, ArrowHead head) {
+  if (head == ArrowHead.none || target.kind != ObjectKind.shape) return 0;
+  return target.width / 2 + (head == ArrowHead.arrow ? line.width / 2 : 0);
 }
 
 /// Recomputes the glued ends of [line] against [lookup]. Ends whose target no
@@ -683,10 +856,22 @@ BoardObject resolveConnector(
   final hasHandle = line.shape == ShapeKind.curve && points.length >= 3;
   final startRef = endTarget?.bounds.center ?? (hasHandle ? points[1] : end);
   if (startTarget != null) {
-    start = attachPoint(startTarget, startRef, elbow: elbow);
+    start = attachPoint(
+      startTarget,
+      startRef,
+      elbow: elbow,
+      gap: _headGap(line, startTarget, line.startHead),
+    );
   }
   final endRef = startTarget?.bounds.center ?? (hasHandle ? points[1] : start);
-  if (endTarget != null) end = attachPoint(endTarget, endRef, elbow: elbow);
+  if (endTarget != null) {
+    end = attachPoint(
+      endTarget,
+      endRef,
+      elbow: elbow,
+      gap: _headGap(line, endTarget, line.endHead),
+    );
+  }
   if (start == points.first && end == points.last) return result;
   final next = <Offset>[start];
   if (hasHandle) {

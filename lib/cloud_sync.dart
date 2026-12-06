@@ -186,12 +186,17 @@ class CloudSync {
     required this.documents,
     required this.adopt,
     required this.flushLocal,
+    this.holdAdopt,
   });
   final CloudDrive drive;
   final SyncState state;
   final List<BoardDocument> Function() documents;
   final AdoptDocument adopt;
   final Future<bool> Function() flushLocal;
+
+  /// True while a board must not be replaced in place (e.g. it is open and
+  /// a voice memo is being recorded); the remote version is retried later.
+  final bool Function(String id)? holdAdopt;
   final Map<String, String> _rejected = {};
 
   /// Downloaded copies of boards that were edited on both devices.
@@ -230,6 +235,7 @@ class CloudSync {
       final localHash = local == null ? null : contentHash(local);
       if (localHash != remoteHash) {
         if (local == null || (entry != null && localHash == entry.hash)) {
+          if (local != null && (holdAdopt?.call(id) ?? false)) continue;
           adopt(incoming);
         } else {
           final copy = BoardDocument(
@@ -341,6 +347,7 @@ class CloudController extends ChangeNotifier {
     required this.adopt,
     required this.flushLocal,
     required this.secrets,
+    this.holdAdopt,
     http.Client? client,
     this.launch,
     this.driveFactory,
@@ -354,6 +361,7 @@ class CloudController extends ChangeNotifier {
   final AdoptDocument adopt;
   final Future<bool> Function() flushLocal;
   final SecretStore secrets;
+  final bool Function(String id)? holdAdopt;
   final http.Client client;
   final UrlLauncher? launch;
   final DriveFactory? driveFactory;
@@ -430,6 +438,7 @@ class CloudController extends ChangeNotifier {
       documents: documents,
       adopt: adopt,
       flushLocal: flushLocal,
+      holdAdopt: holdAdopt,
     );
   }
 

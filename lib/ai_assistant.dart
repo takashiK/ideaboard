@@ -87,6 +87,25 @@ enum _Provider {
       values.firstWhere((p) => p.id == id, orElse: () => gemini);
 }
 
+/// Speech-to-text service for the provider chosen in the AI panel, or null
+/// when no API key has been saved for it.
+Future<AudioTranscriber?> savedTranscriber(SecretStore secrets) async {
+  final provider = _Provider.fromId(
+    await secrets.read(_AIAssistantPanelState._providerName),
+  );
+  final key = (await secrets.read(provider.keyName))?.trim() ?? '';
+  if (key.isEmpty) return null;
+  final model = await secrets.read(provider.modelName) ?? provider.defaultModel;
+  return switch (provider) {
+    _Provider.gemini => GeminiAIService(
+      apiKey: key,
+      model: model,
+      timeout: const Duration(seconds: 180),
+    ),
+    _Provider.openAI => OpenAIAIService(apiKey: key, model: model),
+  };
+}
+
 class _AIAssistantPanelState extends State<AIAssistantPanel> {
   static const _providerName = 'ai.provider';
   final _health = AIHealthMonitor.shared;

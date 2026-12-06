@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -6,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:ideaboard/ai_service.dart';
 import 'package:ideaboard/board_controller.dart';
 import 'package:ideaboard/canvas_viewport.dart';
 import 'package:ideaboard/color_picker.dart';
@@ -15,6 +17,7 @@ import 'package:ideaboard/main.dart';
 import 'package:ideaboard/secret_store.dart';
 import 'package:ideaboard/shape_geometry.dart';
 import 'package:ideaboard/storage.dart';
+import 'package:ideaboard/voice_memo.dart';
 
 void main() {
   testWidgets('Home creates a board and drawing is persisted when returning', (
@@ -43,6 +46,64 @@ void main() {
     final loaded = await store.loadAll();
     expect(loaded.single.pages.single.objects.single.kind, ObjectKind.stroke);
     expect(find.text('最近のボード'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Layers are chosen by tap; boards and layers can be deleted', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final store = _MemoryStore();
+    await tester.pumpWidget(MyApp(store: store));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新しいボード'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('レイヤーを追加'));
+    await tester.pumpAndSettle();
+    ListTile tile(String id) =>
+        tester.widget<ListTile>(find.byKey(ValueKey('layer-$id')));
+    expect(tile('ink').selected, isFalse);
+    await tester.tap(find.byKey(const ValueKey('layer-ink')));
+    await tester.pumpAndSettle();
+    expect(tile('ink').selected, isTrue);
+    final added = find.byWidgetPredicate(
+      (w) =>
+          w is ListTile &&
+          w.key is ValueKey<String> &&
+          (w.key! as ValueKey<String>).value.startsWith('layer-') &&
+          w.key != const ValueKey('layer-ink'),
+    );
+    final addedKey =
+        (tester.widget<ListTile>(added).key! as ValueKey<String>).value;
+    await tester.tap(
+      find.byKey(ValueKey(addedKey.replaceFirst('layer-', 'delete-layer-'))),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('confirm-delete')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey(addedKey)), findsNothing);
+    expect(
+      tester
+          .widget<IconButton>(find.byKey(const ValueKey('delete-layer-ink')))
+          .onPressed,
+      isNull,
+    );
+    await tester.tap(find.byTooltip('ボード一覧へ'));
+    await tester.pumpAndSettle();
+    final id = store._documents.keys.single;
+    await tester.tap(find.byKey(ValueKey('delete-board-$id')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('キャンセル'));
+    await tester.pumpAndSettle();
+    expect(store._documents, hasLength(1));
+    await tester.tap(find.byKey(ValueKey('delete-board-$id')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('confirm-delete')));
+    await tester.pumpAndSettle();
+    expect(store._documents, isEmpty);
+    expect(find.text('最初のアイデアから始めましょう。'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -382,6 +443,156 @@ void main() {
     expect(result?.color, 0x80ff0000);
   });
 
+  testWidgets('Right click / pen barrel accepts text or toggles the tool', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    BoardDocument? latest;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (doc) => latest = doc,
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+          recognizer: _FakeRecognizer(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(
+      find.byKey(const ValueKey('canvas-input')),
+    );
+    bool selected(String tool) =>
+        tester
+            .widget<IconButton>(find.byKey(ValueKey('tool-$tool')))
+            .isSelected ==
+        true;
+    Future<void> secondary(
+      Offset at,
+      PointerDeviceKind kind,
+      int buttons, {
+      Offset move = Offset.zero,
+    }) async {
+      final gesture = await tester.startGesture(
+        origin + at,
+        kind: kind,
+        buttons: buttons,
+      );
+      if (move != Offset.zero) await gesture.moveBy(move);
+      await gesture.up();
+      await tester.pump();
+      await tester.pump();
+    }
+
+    expect(selected('pen'), isTrue);
+    // A right drag neither draws nor switches.
+    await secondary(
+      const Offset(300, 200),
+      PointerDeviceKind.mouse,
+      kSecondaryMouseButton,
+      move: const Offset(120, 60),
+    );
+    expect(latest?.pages.single.objects ?? const [], isEmpty);
+    expect(selected('pen'), isTrue);
+    // With nothing to accept, a right click switches pen ⇄ handwriting.
+    await secondary(
+      const Offset(300, 200),
+      PointerDeviceKind.mouse,
+      kSecondaryMouseButton,
+    );
+    expect(selected('handwriting'), isTrue);
+    final write = await tester.startGesture(
+      origin + const Offset(300, 200),
+      kind: PointerDeviceKind.stylus,
+    );
+    await write.moveBy(const Offset(20, 30));
+    await write.up();
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('「アイデア」に変換'), findsOneWidget);
+    // The barrel button applies the best candidate.
+    await secondary(
+      const Offset(500, 300),
+      PointerDeviceKind.stylus,
+      kStylusContact | kPrimaryStylusButton,
+    );
+    expect(
+      latest!.pages.single.objects
+          .singleWhere((o) => o.kind == ObjectKind.text)
+          .text,
+      'アイデア',
+    );
+    expect(selected('handwriting'), isTrue);
+    await secondary(
+      const Offset(500, 300),
+      PointerDeviceKind.stylus,
+      kStylusContact | kPrimaryStylusButton,
+    );
+    expect(selected('pen'), isTrue);
+  });
+
+  testWidgets('While recognising, the barrel button still switches tools', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final recognizer = _PendingRecognizer();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (_) {},
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+          recognizer: recognizer,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tool-handwriting')));
+    await tester.pump();
+    final origin = tester.getTopLeft(
+      find.byKey(const ValueKey('canvas-input')),
+    );
+    final write = await tester.startGesture(
+      origin + const Offset(300, 200),
+      kind: PointerDeviceKind.stylus,
+    );
+    await write.moveBy(const Offset(20, 30));
+    await write.up();
+    await tester.pump();
+    expect(find.text('認識中…'), findsOneWidget);
+    final barrel = await tester.startGesture(
+      origin + const Offset(500, 300),
+      kind: PointerDeviceKind.stylus,
+      buttons: kStylusContact | kPrimaryStylusButton,
+    );
+    await barrel.up();
+    await tester.pump();
+    expect(
+      tester
+          .widget<IconButton>(find.byKey(const ValueKey('tool-pen')))
+          .isSelected,
+      isTrue,
+    );
+    recognizer.done.complete(const ['アイデア']);
+    await tester.pump();
+  });
+
   testWidgets('Handwriting converts to text and can be restored', (
     tester,
   ) async {
@@ -457,13 +668,28 @@ void main() {
     await rewrite.moveBy(const Offset(20, 30));
     await rewrite.up();
     await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('convert-pending')));
+    await tester.pump();
+    // Undoing a pending stroke recognises the remaining ink again.
+    final extra = await tester.startGesture(
+      origin + const Offset(540, 300),
+      kind: PointerDeviceKind.mouse,
+    );
+    await extra.moveBy(const Offset(20, 30));
+    await extra.up();
+    await tester.pump();
+    await tester.tap(find.byTooltip('元に戻す'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('(1画)'), findsOneWidget);
+    // The best candidate is applied straight from the chip.
+    expect(find.text('「アイデア」に変換'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('accept-handwriting')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('handwriting-apply')));
-    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
     final rewritten = latest!.pages.single.objects.singleWhere(
       (o) => o.kind == ObjectKind.text,
     );
+    expect(rewritten.text, 'アイデア');
     expect(rewritten.sourceIds, hasLength(1));
     expect(
       latest!.pages.single.objects.where(
@@ -473,6 +699,350 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('Pen stroke suggests a clean shape without selecting it', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    BoardDocument? latest;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (doc) => latest = doc,
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(
+      find.byKey(const ValueKey('canvas-input')),
+    );
+    final gesture = await tester.startGesture(
+      origin + const Offset(300, 200),
+      kind: PointerDeviceKind.mouse,
+    );
+    for (final step in const [
+      Offset(20, 0),
+      Offset(0, 12),
+      Offset(-20, 0),
+      Offset(0, -12),
+    ]) {
+      for (var i = 0; i < 10; i++) {
+        await gesture.moveBy(step);
+      }
+    }
+    await gesture.up();
+    await tester.pump();
+    expect(find.text('四角形に整形'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('accept-shape')));
+    await tester.pumpAndSettle();
+    final page = latest!.pages.single;
+    final shape = page.objects.singleWhere((o) => o.kind == ObjectKind.shape);
+    expect(shape.shape, ShapeKind.rectangle);
+    expect(shape.sourceIds, hasLength(1));
+    expect(
+      page.objects.singleWhere((o) => o.kind == ObjectKind.stroke).layerId,
+      BoardController.handwritingLayerId,
+    );
+    expect(find.byKey(const ValueKey('restore-handwriting')), findsNothing);
+    expect(find.byKey(const ValueKey('accept-shape')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A rectangle drawn in three strokes (口) is suggested', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    BoardDocument? latest;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (doc) => latest = doc,
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(
+      find.byKey(const ValueKey('canvas-input')),
+    );
+    Future<void> draw(Offset start, List<Offset> steps) async {
+      final gesture = await tester.startGesture(
+        origin + start,
+        kind: PointerDeviceKind.mouse,
+      );
+      for (final step in steps) {
+        for (var i = 0; i < 10; i++) {
+          await gesture.moveBy(step / 10);
+        }
+      }
+      await gesture.up();
+      await tester.pump();
+    }
+
+    await draw(const Offset(300, 196), const [Offset(1, 128)]);
+    await draw(const Offset(296, 200), const [
+      Offset(206, -2),
+      Offset(-2, 124),
+    ]);
+    expect(find.text('四角形に整形'), findsNothing);
+    await draw(const Offset(298, 320), const [Offset(214, 2)]);
+    expect(find.text('四角形に整形'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('accept-shape')));
+    await tester.pumpAndSettle();
+    final shape = latest!.pages.single.objects.singleWhere(
+      (o) => o.kind == ObjectKind.shape,
+    );
+    expect(shape.shape, ShapeKind.rectangle);
+    expect(shape.sourceIds, hasLength(3));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('The second candidate can be applied straight from the chip', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    BoardDocument? latest;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (doc) => latest = doc,
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final origin = tester.getTopLeft(
+      find.byKey(const ValueKey('canvas-input')),
+    );
+    Future<void> draw(Offset start, List<Offset> steps) async {
+      final gesture = await tester.startGesture(
+        origin + start,
+        kind: PointerDeviceKind.mouse,
+      );
+      for (final step in steps) {
+        for (var i = 0; i < 10; i++) {
+          await gesture.moveBy(step / 10);
+        }
+      }
+      await gesture.up();
+      await tester.pump();
+    }
+
+    // A diamond drawn as two facing 「く」.
+    await draw(const Offset(400, 196), const [
+      Offset(-100, 104),
+      Offset(102, 100),
+    ]);
+    await draw(const Offset(400, 200), const [
+      Offset(102, 100),
+      Offset(-100, 102),
+    ]);
+    expect(find.text('ひし形に整形'), findsOneWidget);
+    expect(find.text('平行四辺形に整形'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('accept-shape-alt')));
+    await tester.pumpAndSettle();
+    final shape = latest!.pages.single.objects.singleWhere(
+      (o) => o.kind == ObjectKind.shape,
+    );
+    expect(shape.shape, ShapeKind.parallelogram);
+    expect(shape.sourceIds, hasLength(2));
+    expect(find.byKey(const ValueKey('accept-shape-alt')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets('Voice memo is recorded, transcribed and linked to the audio', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final recorder = _FakeRecorder();
+    final transcriber = _FakeTranscriber();
+    BoardDocument? latest;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (doc) => latest = doc,
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+          voiceRecorder: recorder,
+          transcriber: () async => transcriber,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tool-record')));
+    await tester.pump();
+    expect(recorder.started, isTrue);
+    expect(find.byKey(const ValueKey('recording-time')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('recording-transcribe')));
+    await tester.pumpAndSettle();
+    // Nothing is sent before the user confirms.
+    expect(transcriber.calls, 0);
+    expect(find.textContaining('送信先: Fake AI'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('transcription-send')));
+    await tester.pumpAndSettle();
+    expect(transcriber.calls, 1);
+    await tester.enterText(
+      find.byKey(const ValueKey('transcript-text')),
+      'edited memo',
+    );
+    await tester.tap(find.byKey(const ValueKey('transcription-apply')));
+    await tester.pumpAndSettle();
+    final objects = latest!.pages.single.objects;
+    final audio = objects.singleWhere((o) => o.kind == ObjectKind.audio);
+    expect(base64Decode(audio.data!), [1, 2, 3]);
+    final text = objects.singleWhere((o) => o.kind == ObjectKind.text);
+    expect(text.text, 'edited memo');
+    expect(text.sourceIds, [audio.id]);
+    expect(transcriber.closed, isTrue);
+    expect(find.byKey(const ValueKey('recording-time')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Back waits for a recording save already in progress', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final recorder = _FakeRecorder()..stopped = Completer<Uint8List>();
+    BoardDocument? latest;
+    var hasMemoAtBack = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (doc) => latest = doc,
+          onBack: () async => hasMemoAtBack =
+              latest?.pages.single.objects.any(
+                (o) => o.kind == ObjectKind.audio,
+              ) ??
+              false,
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+          voiceRecorder: recorder,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tool-record')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('recording-save')));
+    await tester.pump();
+    await tester.tap(find.byTooltip('ボード一覧へ'));
+    await tester.pump();
+    expect(hasMemoAtBack, isFalse);
+    recorder.stopped!.complete(Uint8List.fromList([7]));
+    await tester.pumpAndSettle();
+    expect(hasMemoAtBack, isTrue);
+  });
+
+  testWidgets('Denied microphone offers a text memo and records nothing', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final recorder = _FakeRecorder(permitted: false);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (_) {},
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: MemorySecretStore(),
+          voiceRecorder: recorder,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tool-record')));
+    await tester.pumpAndSettle();
+    expect(recorder.started, isFalse);
+    await tester.tap(find.byKey(const ValueKey('text-memo-instead')));
+    await tester.pumpAndSettle();
+    expect(find.text('テキストを追加'), findsOneWidget);
+  });
+}
+
+class _FakeRecorder implements VoiceRecorder {
+  _FakeRecorder({this.permitted = true});
+  final bool permitted;
+  bool started = false;
+  Completer<Uint8List>? stopped;
+  @override
+  Future<bool> hasPermission() async => permitted;
+  @override
+  Future<void> start() async => started = true;
+  @override
+  Future<Uint8List> stop() async =>
+      stopped?.future ?? Uint8List.fromList([1, 2, 3]);
+  @override
+  Future<void> cancel() async {}
+  @override
+  Future<void> dispose() async {}
+}
+
+class _FakeTranscriber implements AudioTranscriber {
+  int calls = 0;
+  bool closed = false;
+  @override
+  String get displayName => 'Fake AI';
+  @override
+  Future<String> transcribe(
+    Uint8List audio, {
+    required String mimeType,
+    required AICancellation cancellation,
+  }) async {
+    calls++;
+    return 'memo text';
+  }
+
+  @override
+  void close() => closed = true;
 }
 
 class _MemoryStore extends DocumentStore {
@@ -484,6 +1054,17 @@ class _MemoryStore extends DocumentStore {
   Future<void> save(BoardDocument document) async {
     _documents[document.id] = BoardDocument.decode(document.encode());
   }
+
+  @override
+  Future<void> delete(String id) async => _documents.remove(id);
+}
+
+class _PendingRecognizer implements HandwritingRecognizer {
+  final done = Completer<List<String>>();
+  @override
+  bool get isSupported => true;
+  @override
+  Future<List<String>> recognize(List<BoardObject> strokes) => done.future;
 }
 
 class _FakeRecognizer implements HandwritingRecognizer {

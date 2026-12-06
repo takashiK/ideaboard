@@ -13,6 +13,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:win32/win32.dart' show WindowsException;
 
 import 'ai_assistant.dart';
+import 'ai_service.dart';
 import 'background_sync.dart';
 import 'board_controller.dart';
 import 'canvas_viewport.dart';
@@ -22,7 +23,10 @@ import 'color_picker.dart';
 import 'document.dart';
 import 'handwriting.dart';
 import 'shape_geometry.dart';
+import 'shape_recognition.dart';
+import 'shape_tidy.dart';
 import 'storage.dart';
+import 'voice_memo.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -72,6 +76,9 @@ class _MyAppState extends State<MyApp>
   CloudController? _cloud;
   SecretStore? _secrets;
   List<BoardDocument> _documents = [];
+
+  /// Boards deleted in this session; cloud pulls never re-adopt them.
+  final Set<String> _deletedBoards = {};
   BoardDocument? _opened;
 
   /// Bumped when the opened board is replaced by a version from the cloud.
@@ -80,6 +87,7 @@ class _MyAppState extends State<MyApp>
   String? _loadError;
   bool _loading = true;
   bool _closing = false;
+  PageHooks? _page;
   bool _busy = false;
 
   /// Whether the Android upload job was queued since the app last resumed.
@@ -153,6 +161,11 @@ class _MyAppState extends State<MyApp>
       documents: () => _documents,
       adopt: _adoptRemote,
       flushLocal: _flush,
+      // Skipping leaves the sync entry untouched, so a board whose deletion
+      // is still in progress (and may fail) is not marked as up to date.
+      holdAdopt: (id) =>
+          _deletedBoards.contains(id) ||
+          (_opened?.id == id && (_page?.busy() ?? false)),
       launch: (uri) => launchUrl(uri, mode: LaunchMode.externalApplication),
       secrets: _secrets,
     );
@@ -188,6 +201,9 @@ class _MyAppState extends State<MyApp>
   /// Stores a board received from the cloud and shows it in place of the
   /// local copy (which the sync engine verified has no unsynced edits).
   BoardDocument _adoptRemote(BoardDocument remote) {
+    // A board deleted on this device while a pull was downloading it must not
+    // come back (it is no longer local, so holdAdopt does not apply).
+    if (_deletedBoards.contains(remote.id)) return remote;
     final queue = _saveQueue!;
     final known = _documents
         .where((d) => d.id == remote.id)
@@ -291,6 +307,43 @@ class _MyAppState extends State<MyApp>
     super.dispose();
   }
 
+  Future<void> _deleteBoard(BoardDocument document) async {
+    if (_busy || _closing) return;
+    final context = _navigator.currentContext;
+    if (context == null) return;
+    final cloud = _cloud?.provider?.label;
+    if (!await confirmDelete(
+      context,
+      'ボードを削除',
+      '「${document.name}」をこの端末から削除しますか？\n'
+          'ファイルは保存フォルダ内の trash フォルダへ移動します。'
+          '${cloud == null ? '' : '\n$cloud 上のコピーは削除されません。'}',
+    )) {
+      return;
+    }
+    if (!mounted || _busy || _closing) return;
+    setState(() => _busy = true);
+    _deletedBoards.add(document.id);
+    try {
+      // Let any in-flight write finish so it cannot recreate the file.
+      if (!await _flush()) {
+        _deletedBoards.remove(document.id);
+        return;
+      }
+      _saveQueue!.discard(document.id);
+      await _store!.delete(document.id);
+      _documents = [
+        for (final d in _documents)
+          if (d.id != document.id) d,
+      ];
+    } on FileSystemException catch (error) {
+      _deletedBoards.remove(document.id);
+      _showError(error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _newBoard() async {
     if (_busy || _closing) return;
     setState(() => _busy = true);
@@ -307,14 +360,16 @@ class _MyAppState extends State<MyApp>
     if (_busy || _closing) return;
     setState(() => _busy = true);
     try {
-      final picked = await FilePicker.platform.pickFiles(
+      final picked = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: ['json'],
-        withData: true,
       );
       if (picked == null) return;
-      final bytes = picked.files.single.bytes;
-      if (bytes == null) throw const FormatException('ファイルの内容を読み込めません。');
+      final size = picked.lengthSync() ?? await picked.length();
+      if (size != null && size > maxDocumentBytes) {
+        throw const FormatException('256MBを超えるドキュメントは読み込めません。');
+      }
+      final bytes = await picked.readAsBytes();
       if (bytes.length > maxDocumentBytes) {
         throw const FormatException('256MBを超えるドキュメントは読み込めません。');
       }
@@ -350,6 +405,7 @@ class _MyAppState extends State<MyApp>
     await WidgetsBinding.instance.endOfFrame;
     var exit = false;
     try {
+      await _page?.finish();
       exit = _store == null || await _flush() && await _uploadBeforeExit();
     } finally {
       if (exit) {
@@ -492,6 +548,7 @@ class _MyAppState extends State<MyApp>
             onOpen: (d) {
               if (!_busy && !_closing) setState(() => _opened = d);
             },
+            onDelete: _busy || _closing ? null : _deleteBoard,
           )
         : CanvasPage(
             key: ValueKey('${_opened!.id}#$_generation'),
@@ -503,12 +560,46 @@ class _MyAppState extends State<MyApp>
             saveFailed: _saveQueue!.lastError != null,
             secrets: _secrets!,
             onSave: _saveNow,
+            onFinishHook: (hooks, attach) {
+              if (attach) {
+                _page = hooks;
+              } else if (_page == hooks) {
+                _page = null;
+              }
+            },
             onBack: () async {
               if (await _flush() && mounted) setState(() => _opened = null);
             },
           ),
   );
 }
+
+/// Asks before a destructive action; resolves to true only on 削除.
+Future<bool> confirmDelete(
+  BuildContext context,
+  String title,
+  String message,
+) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('キャンセル'),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm-delete'),
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('削除'),
+          ),
+        ],
+      ),
+    ) ??
+    false;
 
 class HomePage extends StatelessWidget {
   const HomePage({
@@ -517,6 +608,7 @@ class HomePage extends StatelessWidget {
     required this.onNew,
     required this.onImport,
     required this.onOpen,
+    this.onDelete,
     this.onSettings,
     this.cloudProvider,
     this.cloudError = false,
@@ -525,6 +617,7 @@ class HomePage extends StatelessWidget {
   final VoidCallback? onNew;
   final VoidCallback? onImport;
   final ValueChanged<BoardDocument> onOpen;
+  final ValueChanged<BoardDocument>? onDelete;
   final VoidCallback? onSettings;
   final String? cloudProvider;
   final bool cloudError;
@@ -660,14 +753,34 @@ class HomePage extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Expanded(
-                                  child: Container(
-                                    width: double.infinity,
-                                    color: const Color(0xffeef0fb),
-                                    child: const Icon(
-                                      Icons.dashboard_outlined,
-                                      size: 48,
-                                      color: Color(0xff8185d9),
-                                    ),
+                                  child: Stack(
+                                    children: [
+                                      Container(
+                                        width: double.infinity,
+                                        color: const Color(0xffeef0fb),
+                                        child: const Icon(
+                                          Icons.dashboard_outlined,
+                                          size: 48,
+                                          color: Color(0xff8185d9),
+                                        ),
+                                      ),
+                                      Positioned(
+                                        top: 4,
+                                        right: 4,
+                                        child: IconButton(
+                                          key: ValueKey(
+                                            'delete-board-${document.id}',
+                                          ),
+                                          tooltip: 'ボードを削除',
+                                          icon: const Icon(
+                                            Icons.delete_outline,
+                                          ),
+                                          onPressed: onDelete == null
+                                              ? null
+                                              : () => onDelete!(document),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                                 Padding(
@@ -713,6 +826,8 @@ class HomePage extends StatelessWidget {
   );
 }
 
+typedef PageHooks = ({Future<void> Function() finish, bool Function() busy});
+
 class CanvasPage extends StatefulWidget {
   const CanvasPage({
     super.key,
@@ -726,9 +841,23 @@ class CanvasPage extends StatefulWidget {
     required this.secrets,
     this.enabled = true,
     this.recognizer,
+    this.voiceRecorder,
+    this.voicePlayer,
+    this.transcriber,
+    this.onFinishHook,
   });
   final bool enabled;
   final HandwritingRecognizer? recognizer;
+
+  /// Registers (attach: true) or removes the open page's hooks: [PageHooks.finish]
+  /// stops a recording before the app saves for exit, and [PageHooks.busy]
+  /// tells the app not to replace the page while media work is in progress.
+  final void Function(PageHooks hooks, bool attach)? onFinishHook;
+
+  /// Test hooks; the platform implementations are used when null.
+  final VoiceRecorder? voiceRecorder;
+  final VoicePlayer? voicePlayer;
+  final Future<AudioTranscriber?> Function()? transcriber;
   final BoardDocument document;
   final ValueChanged<BoardDocument> onChanged;
   final Future<void> Function() onBack;
@@ -740,6 +869,13 @@ class CanvasPage extends StatefulWidget {
   @override
   State<CanvasPage> createState() => _CanvasPageState();
 }
+
+/// Background recognition of [strokes] (best candidate first once ready).
+typedef _InkGuess = ({
+  List<BoardObject> strokes,
+  Future<List<String>> future,
+  List<String>? result,
+});
 
 class _CanvasPageState extends State<CanvasPage> {
   late final BoardController _board;
@@ -758,24 +894,71 @@ class _CanvasPageState extends State<CanvasPage> {
   late final HandwritingRecognizer _recognizer =
       widget.recognizer ?? createPlatformRecognizer();
 
+  /// Recognition of the pending handwriting, started after every stroke so
+  /// the best candidate can be applied straight from the chip.
+  _InkGuess? _inkGuess;
+
+  /// Recent pen strokes (snapshots) considered together for shape tidying.
+  final List<(BoardObject, DateTime)> _recentPen = [];
+  ({List<BoardObject> strokes, ShapeRecognition result})? _shapeSuggestion;
+  Timer? _shapeSuggestionTimer;
+  bool _shapeAssist = true;
+
+  VoiceRecorder? _recorder;
+  VoicePlayer? _player;
+  StreamSubscription<void>? _playerDone;
+  String? _playingId;
+  bool _recording = false;
+  bool _recordingBusy = false;
+  Future<BoardObject?>? _stopping;
+  final Stopwatch _recordingClock = Stopwatch();
+  Timer? _recordingTicker;
+  late final AppLifecycleListener _lifecycle = AppLifecycleListener(
+    // A memo in progress is kept when the app goes to the background
+    // (Android does not allow microphone use there).
+    onPause: () => unawaited(_stopRecording(save: true)),
+  );
+
   @override
   void initState() {
     super.initState();
     _board = BoardController(widget.document);
     _lastRevision = widget.document.revision;
     _board.addListener(_changed);
+    _lifecycle;
+    widget.onFinishHook?.call(_hooks, true);
   }
+
+  Future<void> _finishPending() => _stopRecording(save: true);
+  bool _mediaBusy() => _recording || _recordingBusy || _stopping != null;
+  PageHooks get _hooks => (finish: _finishPending, busy: _mediaBusy);
 
   void _changed() {
     if (_lastRevision != _board.document.revision) {
       _lastRevision = _board.document.revision;
       widget.onChanged(_board.document);
+      // Undo, erasing or moving pending ink invalidates its recognition.
+      if (_inkGuess != null || _pendingInk.isNotEmpty) _guessInk();
     }
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _shapeSuggestionTimer?.cancel();
+    _recordingTicker?.cancel();
+    _lifecycle.dispose();
+    unawaited(_playerDone?.cancel());
+    // Normal exits stop and save via _back(); this only releases devices.
+    final recorder = _recorder;
+    if (recorder != null) {
+      final Future<void> release = _recording
+          ? recorder.cancel()
+          : _stopping ?? Future<void>.value();
+      unawaited(release.whenComplete(recorder.dispose));
+    }
+    unawaited(_player?.dispose());
+    widget.onFinishHook?.call(_hooks, false);
     _board.removeListener(_changed);
     _board.dispose();
     super.dispose();
@@ -797,6 +980,10 @@ class _CanvasPageState extends State<CanvasPage> {
   }
 
   Future<void> _editText(Offset position, BoardObject? original) async {
+    if (original?.kind == ObjectKind.audio) {
+      await _togglePlay(original!);
+      return;
+    }
     if (original != null && original.kind != ObjectKind.text) {
       await _editLabel(original);
       return;
@@ -925,11 +1112,18 @@ class _CanvasPageState extends State<CanvasPage> {
       return;
     }
     final pageId = _board.page.id;
-    final candidates = _recognizer.isSupported
-        ? _recognizer.recognize(strokes)
-        : Future<List<String>>.error(
+    final guess = _inkGuess;
+    // A finished guess without candidates (possibly a failure, e.g. the model
+    // could not be downloaded) is retried.
+    final candidates = !_recognizer.isSupported
+        ? Future<List<String>>.error(
             StateError('この端末では手書き認識に対応していません。文字を入力してください。'),
-          );
+          )
+        : guess != null &&
+              _sameStrokes(guess.strokes, strokes) &&
+              guess.result?.isEmpty != true
+        ? guess.future
+        : _recognizer.recognize(strokes);
     final text = await showHandwritingDialog(
       context,
       strokes: strokes,
@@ -940,6 +1134,70 @@ class _CanvasPageState extends State<CanvasPage> {
       widget.onError(StateError('ページが変更されました。もう一度お試しください。'));
       return;
     }
+    _applyHandwriting(strokes, text, pending: pending);
+  }
+
+  /// Whether [guess] was made from exactly the current pending strokes
+  /// (edited strokes are new instances, so their ink is checked too).
+  bool _inkMatches(_InkGuess? guess) =>
+      guess != null && _sameStrokes(guess.strokes, _pendingStrokes);
+
+  static bool _sameStrokes(List<BoardObject> a, List<BoardObject> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!identical(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  /// Starts recognising the pending handwriting in the background, unless
+  /// it is already recognised as it is.
+  void _guessInk() {
+    if (_inkMatches(_inkGuess)) return;
+    final strokes = _pendingStrokes;
+    if (strokes.isEmpty || !_recognizer.isSupported) {
+      _inkGuess = null;
+      return;
+    }
+    final Future<List<String>> future;
+    try {
+      future = _recognizer.recognize(strokes);
+    } catch (_) {
+      _inkGuess = null;
+      return;
+    }
+    _inkGuess = (strokes: strokes, future: future, result: null);
+    void finish(List<String> result) {
+      final guess = _inkGuess;
+      if (!mounted || guess == null || guess.future != future) return;
+      setState(
+        () => _inkGuess = (
+          strokes: guess.strokes,
+          future: future,
+          result: result,
+        ),
+      );
+    }
+
+    future.then(finish, onError: (Object _) => finish(const []));
+  }
+
+  /// The ready recognition of the current pending handwriting, if any.
+  List<String>? get _currentInkGuess =>
+      _inkMatches(_inkGuess) ? _inkGuess!.result : null;
+
+  /// Converts the pending handwriting into its best candidate directly.
+  void _acceptHandwriting() {
+    final best = _currentInkGuess;
+    if (best == null || best.isEmpty) return;
+    _applyHandwriting(_pendingStrokes, best.first, pending: true);
+  }
+
+  void _applyHandwriting(
+    List<BoardObject> strokes,
+    String text, {
+    required bool pending,
+  }) {
     final ids = strokes.map((s) => s.id).toList();
     _run(() {
       _board.convertHandwriting(
@@ -952,7 +1210,440 @@ class _CanvasPageState extends State<CanvasPage> {
             ? _pendingInk.clear
             : () => _pendingInk.removeWhere(ids.contains),
       );
+      _guessInk();
     });
+  }
+
+  /// Whether [snapshot] is still on the board exactly as it was drawn.
+  bool _unchanged(BoardObject snapshot) {
+    final current = _board.index[snapshot.id];
+    return current != null &&
+        current.kind == ObjectKind.stroke &&
+        current.layerId == snapshot.layerId &&
+        current.bounds == snapshot.bounds &&
+        current.points.length == snapshot.points.length &&
+        _board.isEditable(current);
+  }
+
+  BoardObject? _attachTargetAt(Offset point) {
+    final tolerance = 8 / _view.scale;
+    final candidates = _board.index.queryObjects(
+      Rect.fromCircle(center: point, radius: tolerance),
+    );
+    for (final object in candidates.reversed) {
+      if (!_board.isVisible(object) ||
+          isLineObject(object) ||
+          object.kind == ObjectKind.stroke) {
+        continue;
+      }
+      if (hitTestObject(object, point, tolerance)) return object;
+    }
+    return null;
+  }
+
+  ShapeRecognition _recognizeShape(List<BoardObject> strokes) => recognizeShape(
+    strokes,
+    attachAt: _attachTargetAt,
+    lookup: (id) => _board.index[id],
+  );
+
+  void _dismissShapeSuggestion() {
+    _shapeSuggestionTimer?.cancel();
+    if (_shapeSuggestion != null) setState(() => _shapeSuggestion = null);
+  }
+
+  /// After each pen stroke, suggests a clean shape for it (possibly together
+  /// with the strokes drawn just before it) without interrupting drawing.
+  void _penStroke(BoardObject stroke) {
+    _shapeSuggestionTimer?.cancel();
+    final now = DateTime.now();
+    _recentPen.removeWhere(
+      (e) =>
+          now.difference(e.$2) > const Duration(seconds: 4) ||
+          !_unchanged(e.$1),
+    );
+    final reach = stroke.bounds.inflate(
+      math.max(12 / _view.scale, stroke.bounds.longestSide * 0.2),
+    );
+    final neighbours = [
+      for (final e in _recentPen)
+        if (e.$1.bounds.overlaps(reach)) e.$1,
+    ];
+    _recentPen.add((stroke, now));
+    if (_recentPen.length > 8) _recentPen.removeAt(0);
+    ({List<BoardObject> strokes, ShapeRecognition result})? found;
+    if (_shapeAssist) {
+      for (
+        var k = math.min(3, neighbours.length);
+        k >= 0 && found == null;
+        k--
+      ) {
+        final group = [...neighbours.sublist(neighbours.length - k), stroke];
+        final size = pointsBounds([
+          for (final s in group) ...[s.bounds.topLeft, s.bounds.bottomRight],
+        ]);
+        // Small marks are most likely writing, not diagrams.
+        if (size.longestSide * _view.scale < 48) continue;
+        final result = _recognizeShape(group);
+        if (result.confident) found = (strokes: group, result: result);
+      }
+    }
+    setState(() => _shapeSuggestion = found);
+    if (found != null) {
+      _shapeSuggestionTimer = Timer(
+        const Duration(seconds: 8),
+        _dismissShapeSuggestion,
+      );
+    }
+  }
+
+  void _applyShape(
+    List<BoardObject> strokes,
+    ShapeCandidate candidate, {
+    required bool select,
+  }) {
+    if (!strokes.every(_unchanged)) {
+      widget.onError(StateError('元の線が変更されたため整形を中止しました。'));
+      return;
+    }
+    final ids = strokes.map((s) => s.id).toList();
+    _run(() {
+      // Glue targets may have moved or gone since recognition.
+      final result = resolveConnector(
+        candidate.object,
+        (id) => _board.index[id],
+      );
+      _board.convertHandwriting(ids, result, select: select);
+      _recentPen.removeWhere((e) => ids.contains(e.$1.id));
+    });
+  }
+
+  /// Pen barrel button / right click: applies the best candidate on show,
+  /// otherwise switches between the pen and the handwriting tool.
+  void _secondaryTap() {
+    if (_tool == BoardTool.handwriting && _pendingStrokes.isNotEmpty) {
+      final guess = _currentInkGuess;
+      if (guess != null && guess.isNotEmpty) {
+        _acceptHandwriting();
+        return;
+      }
+    }
+    if (_tool == BoardTool.pen &&
+        _shapeSuggestion != null &&
+        _shapeSuggestion!.strokes.every(_unchanged)) {
+      _acceptShapeSuggestion();
+      return;
+    }
+    final next = switch (_tool) {
+      BoardTool.pen => BoardTool.handwriting,
+      BoardTool.handwriting => BoardTool.pen,
+      _ => null,
+    };
+    if (next == null) return;
+    setState(() {
+      _board.select({});
+      _tool = next;
+    });
+  }
+
+  void _acceptShapeSuggestion({bool alternative = false}) {
+    final suggestion = _shapeSuggestion;
+    _dismissShapeSuggestion();
+    if (suggestion == null) return;
+    final candidates = suggestion.result.candidates;
+    _applyShape(
+      suggestion.strokes,
+      alternative && candidates.length > 1 ? candidates[1] : candidates.first,
+      select: false,
+    );
+  }
+
+  /// Opens the comparison dialog for the suggestion or the selected strokes.
+  Future<void> _tidyShape({bool suggestion = false}) async {
+    final pending = _shapeSuggestion;
+    final strokes = suggestion
+        ? pending?.strokes ?? const <BoardObject>[]
+        : _board.selected;
+    _dismissShapeSuggestion();
+    if (strokes.isEmpty ||
+        strokes.length > 4 ||
+        strokes.any((o) => o.kind != ObjectKind.stroke)) {
+      widget.onError(StateError('整形する線を1〜4本選択してください。'));
+      return;
+    }
+    final recognition = suggestion && pending != null
+        ? pending.result
+        : _recognizeShape(strokes);
+    if (recognition.candidates.isEmpty) {
+      widget.onError(StateError('図形として認識できませんでした。'));
+      return;
+    }
+    final pageId = _board.page.id;
+    final choice = await showShapeTidyDialog(
+      context,
+      strokes: strokes,
+      recognition: recognition,
+    );
+    if (!mounted || !widget.enabled || choice == null) return;
+    if (_board.page.id != pageId) {
+      widget.onError(StateError('ページが変更されました。もう一度お試しください。'));
+      return;
+    }
+    _applyShape(strokes, choice, select: !suggestion);
+  }
+
+  Future<void> _back() async {
+    await _stopRecording(save: true);
+    if (mounted) await widget.onBack();
+  }
+
+  Future<void> _startRecording() async {
+    if (_recording || _recordingBusy || _stopping != null) return;
+    if (_board.activeLayerId == null) {
+      widget.onError(StateError('表示中の編集可能なレイヤーがありません。'));
+      return;
+    }
+    _recordingBusy = true;
+    try {
+      final recorder = _recorder ??=
+          widget.voiceRecorder ?? PlatformVoiceRecorder();
+      if (!await recorder.hasPermission()) {
+        if (mounted) await _offerTextMemo();
+        return;
+      }
+      await _stopPlayback();
+      await recorder.start();
+      if (!mounted) {
+        await recorder.cancel();
+        return;
+      }
+      _recordingClock
+        ..reset()
+        ..start();
+      _recordingTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (_recordingClock.elapsed >= maxVoiceMemoLength) {
+          unawaited(_stopRecording(save: true));
+        } else if (mounted) {
+          setState(() {});
+        }
+      });
+      setState(() => _recording = true);
+    } on Exception catch (error) {
+      widget.onError(StateError('録音を開始できません: $error'));
+    } finally {
+      _recordingBusy = false;
+    }
+  }
+
+  /// Microphone unavailable or denied: offer a typed memo instead (R02).
+  Future<void> _offerTextMemo() async {
+    final text = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('マイクを使用できません'),
+        content: const Text(
+          'マイクへのアクセスが許可されていないか、マイクが見つかりません。'
+          '端末の設定でマイクを許可するか、代わりにテキストでメモを残せます。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('閉じる'),
+          ),
+          FilledButton(
+            key: const ValueKey('text-memo-instead'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('テキストでメモ'),
+          ),
+        ],
+      ),
+    );
+    if (text == true && mounted) {
+      await _editText(_view.toWorld(_canvasSize.center(Offset.zero)), null);
+    }
+  }
+
+  /// Stops the recording. Concurrent callers (back, close, pause) await the
+  /// same in-flight save so the memo is on the board before they continue.
+  Future<void> _stopRecording({
+    required bool save,
+    bool transcribe = false,
+  }) async {
+    final pending = _stopping;
+    if (pending != null) {
+      await pending;
+      return;
+    }
+    if (!_recording) return;
+    final stopping = _finishRecording(save);
+    _stopping = stopping;
+    final BoardObject? memo;
+    try {
+      memo = await stopping;
+    } finally {
+      _stopping = null;
+    }
+    // The dialog is outside the awaited save so closing is not blocked by it.
+    if (transcribe && memo != null && mounted) await _transcribe(memo);
+  }
+
+  Future<BoardObject?> _finishRecording(bool save) async {
+    _recordingTicker?.cancel();
+    _recordingClock.stop();
+    final length = _recordingClock.elapsed;
+    final recorder = _recorder!;
+    setState(() => _recording = false);
+    try {
+      if (!save) {
+        await recorder.cancel();
+        return null;
+      }
+      final audio = await recorder.stop();
+      if (!mounted) return null;
+      if (audio.isEmpty) throw const FormatException('録音データがありません。');
+      final layer = _board.activeLayerId;
+      if (layer == null) throw StateError('表示中の編集可能なレイヤーがありません。');
+      final memo = voiceMemoObject(
+        audio: audio,
+        length: length,
+        center: _view.toWorld(_canvasSize.center(Offset.zero)),
+        layerId: layer,
+      );
+      _board.addObjects([memo], select: false);
+      return memo;
+    } on StateError catch (error) {
+      widget.onError(error);
+    } on Exception catch (error) {
+      widget.onError(StateError('録音を保存できません: $error'));
+    }
+    return null;
+  }
+
+  Future<void> _stopPlayback() async {
+    if (_playingId == null) return;
+    await _player?.stop();
+    if (mounted) setState(() => _playingId = null);
+  }
+
+  Future<void> _togglePlay(BoardObject audio) async {
+    if (_playingId == audio.id) {
+      await _stopPlayback();
+      return;
+    }
+    if (_recording) return;
+    try {
+      final player = _player ??= widget.voicePlayer ?? PlatformVoicePlayer();
+      _playerDone ??= player.onComplete.listen((_) {
+        if (mounted) setState(() => _playingId = null);
+      });
+      await player.play(audio.id, base64Decode(audio.data!));
+      if (mounted) setState(() => _playingId = audio.id);
+    } on Exception catch (error) {
+      widget.onError(StateError('音声を再生できません: $error'));
+    }
+  }
+
+  /// Sends one memo to the configured AI provider after confirmation and
+  /// places the reviewed transcript next to it, linked to the audio.
+  Future<void> _transcribe(BoardObject audio) async {
+    final pageId = _board.page.id;
+    final AudioTranscriber? transcriber;
+    try {
+      transcriber =
+          await (widget.transcriber?.call() ??
+              savedTranscriber(widget.secrets));
+    } on Exception catch (error) {
+      widget.onError(StateError('AI設定を読み込めません: $error'));
+      return;
+    }
+    if (!mounted) {
+      transcriber?.close();
+      return;
+    }
+    if (transcriber == null) {
+      widget.onError(
+        StateError('文字起こしにはAIの接続設定が必要です。AIパネルでGeminiまたはOpenAIのAPIキーを設定してください。'),
+      );
+      return;
+    }
+    try {
+      final text = await showTranscriptionDialog(
+        context,
+        transcriber: transcriber,
+        memoLabel: audio.text,
+        audio: base64Decode(audio.data!),
+      );
+      if (!mounted || !widget.enabled || text == null) return;
+      final current = _board.index[audio.id];
+      if (_board.page.id != pageId ||
+          current == null ||
+          current.data != audio.data) {
+        widget.onError(StateError('元の音声メモが変更されたため、文字起こし結果を追加しませんでした。'));
+        return;
+      }
+      _run(
+        () => _board.addObjects([
+          transcriptObject(current, text, const DrawStyle().color),
+        ], select: false),
+      );
+    } finally {
+      transcriber.close();
+    }
+  }
+
+  Widget _mediaPanel() {
+    final children = _recording
+        ? [
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 8),
+              child: Icon(Icons.fiber_manual_record, color: Colors.red),
+            ),
+            Text(
+              '録音中 ${formatMemoDuration(_recordingClock.elapsed)}'
+              ' / ${formatMemoDuration(maxVoiceMemoLength)}',
+              key: const ValueKey('recording-time'),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              key: const ValueKey('recording-cancel'),
+              onPressed: () => _stopRecording(save: false),
+              child: const Text('取消'),
+            ),
+            OutlinedButton(
+              key: const ValueKey('recording-save'),
+              onPressed: () => _stopRecording(save: true),
+              child: const Text('保存'),
+            ),
+            const SizedBox(width: 6),
+            FilledButton(
+              key: const ValueKey('recording-transcribe'),
+              onPressed: () => _stopRecording(save: true, transcribe: true),
+              child: const Text('保存して文字起こし'),
+            ),
+          ]
+        : [
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 8),
+              child: Icon(Icons.volume_up_outlined),
+            ),
+            Text(_board.index[_playingId!]?.text ?? '音声メモ'),
+            const SizedBox(width: 4),
+            IconButton(
+              key: const ValueKey('playback-stop'),
+              tooltip: '再生を停止',
+              onPressed: _stopPlayback,
+              icon: const Icon(Icons.stop),
+            ),
+          ];
+    return Material(
+      color: Colors.white,
+      elevation: 3,
+      borderRadius: BorderRadius.circular(24),
+      child: Padding(
+        padding: const EdgeInsets.all(6),
+        child: Row(mainAxisSize: MainAxisSize.min, children: children),
+      ),
+    );
   }
 
   Future<void> _image() async {
@@ -963,14 +1654,17 @@ class _CanvasPageState extends State<CanvasPage> {
       return;
     }
     try {
-      final picked = await FilePicker.platform.pickFiles(
+      final picked = await FilePicker.pickFile(
         type: FileType.custom,
         allowedExtensions: ['png', 'jpg', 'jpeg', 'webp'],
-        withData: true,
       );
       if (picked == null || !mounted) return;
-      final bytes = picked.files.single.bytes;
-      if (bytes == null || bytes.isEmpty) {
+      final length = picked.lengthSync() ?? await picked.length();
+      if (length != null && length > 20 * 1024 * 1024) {
+        throw const FormatException('画像は20MB以下にしてください。');
+      }
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty) {
         throw const FormatException('画像を読み込めません。');
       }
       if (bytes.length > 20 * 1024 * 1024) {
@@ -1020,11 +1714,10 @@ class _CanvasPageState extends State<CanvasPage> {
         RegExp(r'[<>:"/\\|?*\x00-\x1f]'),
         '_',
       );
-      final path = await FilePicker.platform.saveFile(
+      final path = await FilePicker.saveFile(
         dialogTitle: 'ボードをJSONとして保存',
         fileName: '${name.isEmpty ? 'board' : name}.json',
-        type: FileType.custom,
-        allowedExtensions: ['json'],
+        mimeType: 'application/json',
         bytes: bytes,
       );
       if (path == null || !mounted) return;
@@ -1108,6 +1801,44 @@ class _CanvasPageState extends State<CanvasPage> {
     );
   }
 
+  Future<void> _deletePage(BoardPage page) async {
+    final count = page.objects
+        .where((o) => o.layerId != BoardController.handwritingLayerId)
+        .length;
+    if (!await confirmDelete(
+      context,
+      'ページを削除',
+      '「${page.name}」${count > 0 ? 'と$count個のオブジェクト' : ''}を削除しますか？\n'
+          '「元に戻す」で復元できます。',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+    final current = _board.page.id == page.id;
+    _run(() => _board.deletePage(page.id));
+    if (current) {
+      setState(() {
+        _view.scale = 1;
+        _view.translation = const Offset(80, 80);
+      });
+    }
+  }
+
+  Future<void> _deleteLayer(BoardLayer layer) async {
+    final count = _board.page.objects
+        .where((o) => o.layerId == layer.id)
+        .length;
+    if (!await confirmDelete(
+      context,
+      'レイヤーを削除',
+      '「${layer.name}」${count > 0 ? 'と含まれる$count個のオブジェクト' : ''}を削除しますか？\n'
+          '「元に戻す」で復元できます。',
+    )) {
+      return;
+    }
+    if (mounted) _run(() => _board.deleteLayer(layer.id));
+  }
+
   Widget _pagesPanel({bool compact = false}) => SizedBox(
     width: compact ? null : 224,
     child: ListView(
@@ -1131,19 +1862,42 @@ class _CanvasPageState extends State<CanvasPage> {
                 Navigator.pop(context);
               }
             },
+            trailing: _board.document.pages.length > 1
+                ? IconButton(
+                    key: ValueKey('delete-page-${page.id}'),
+                    tooltip: 'ページを削除',
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    onPressed: () => _deletePage(page),
+                  )
+                : null,
           ),
         const Divider(height: 32),
         _panelHeading('レイヤー', Icons.add, _board.addLayer),
         for (final layer in _board.page.layers)
           ListTile(
+            key: ValueKey('layer-${layer.id}'),
             dense: true,
             title: Text(layer.name, style: const TextStyle(fontSize: 12)),
+            selected: layer.id == _board.activeLayerId,
+            selectedTileColor: const Color(0xffeef0ff),
             subtitle: layer.id == _board.activeLayerId
                 ? const Text(
                     '描画先',
                     style: TextStyle(fontSize: 11, color: Color(0xff6366f1)),
                   )
                 : null,
+            // Tapping a layer makes it the drawing target.
+            onTap: layer.id == BoardController.handwritingLayerId
+                ? null
+                : () => _run(() {
+                    if (!_board.setActiveLayer(layer.id)) {
+                      widget.onError(
+                        StateError(
+                          '「${layer.name}」は非表示またはロック中です。表示してロックを解除すると描画先になります。',
+                        ),
+                      );
+                    }
+                  }),
             leading: IconButton(
               tooltip: layer.visible ? 'レイヤーを非表示' : 'レイヤーを表示',
               icon: Icon(
@@ -1155,14 +1909,39 @@ class _CanvasPageState extends State<CanvasPage> {
               onPressed: () =>
                   _board.updateLayer(layer.copyWith(visible: !layer.visible)),
             ),
-            trailing: IconButton(
-              tooltip: layer.locked ? 'ロックを解除' : 'レイヤーをロック',
-              icon: Icon(
-                layer.locked ? Icons.lock_outline : Icons.lock_open_outlined,
-                size: 18,
-              ),
-              onPressed: () =>
-                  _board.updateLayer(layer.copyWith(locked: !layer.locked)),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: layer.locked ? 'ロックを解除' : 'レイヤーをロック',
+                  icon: Icon(
+                    layer.locked
+                        ? Icons.lock_outline
+                        : Icons.lock_open_outlined,
+                    size: 18,
+                  ),
+                  onPressed: () =>
+                      _board.updateLayer(layer.copyWith(locked: !layer.locked)),
+                ),
+                if (layer.id != BoardController.handwritingLayerId)
+                  IconButton(
+                    key: ValueKey('delete-layer-${layer.id}'),
+                    tooltip: layer.locked ? 'ロック中は削除できません' : 'レイヤーを削除',
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    onPressed:
+                        layer.locked ||
+                            _board.page.layers
+                                    .where(
+                                      (l) =>
+                                          l.id !=
+                                          BoardController.handwritingLayerId,
+                                    )
+                                    .length <
+                                2
+                        ? null
+                        : () => _deleteLayer(layer),
+                  ),
+              ],
             ),
             contentPadding: const EdgeInsets.symmetric(horizontal: 4),
           ),
@@ -1270,6 +2049,13 @@ class _CanvasPageState extends State<CanvasPage> {
         selected.isNotEmpty &&
         selected.every((o) => o.kind == ObjectKind.stroke);
     final restoreTarget = selected.where(_board.isRestorable).firstOrNull;
+    final audio = single?.kind == ObjectKind.audio ? single : null;
+    final sourceAudio = single?.kind == ObjectKind.text
+        ? single!.sourceIds
+              .map((id) => _board.index[id])
+              .where((o) => o?.kind == ObjectKind.audio)
+              .firstOrNull
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1310,6 +2096,39 @@ class _CanvasPageState extends State<CanvasPage> {
                 : _objectLabel(single.kind),
             style: const TextStyle(fontSize: 12),
           ),
+          if (audio != null || sourceAudio != null) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                FilledButton.tonalIcon(
+                  key: const ValueKey('play-audio'),
+                  onPressed: () => _togglePlay((audio ?? sourceAudio)!),
+                  icon: Icon(
+                    _playingId == (audio ?? sourceAudio)!.id
+                        ? Icons.stop
+                        : Icons.play_arrow,
+                    size: 16,
+                  ),
+                  label: Text(
+                    _playingId == (audio ?? sourceAudio)!.id
+                        ? '停止'
+                        : audio != null
+                        ? '再生'
+                        : '元の音声を再生',
+                  ),
+                ),
+                if (audio != null)
+                  FilledButton.tonalIcon(
+                    key: const ValueKey('transcribe-audio'),
+                    onPressed: () => _transcribe(audio),
+                    icon: const Icon(Icons.subtitles_outlined, size: 16),
+                    label: const Text('文字起こし'),
+                  ),
+              ],
+            ),
+          ],
           if (strokesOnly || restoreTarget != null) ...[
             const SizedBox(height: 8),
             if (strokesOnly)
@@ -1319,6 +2138,15 @@ class _CanvasPageState extends State<CanvasPage> {
                 icon: const Icon(Icons.text_fields, size: 16),
                 label: const Text('文字に変換'),
               ),
+            if (strokesOnly && selected.length <= 4) ...[
+              const SizedBox(height: 6),
+              FilledButton.tonalIcon(
+                key: const ValueKey('tidy-shape'),
+                onPressed: _tidyShape,
+                icon: const Icon(Icons.auto_fix_high, size: 16),
+                label: const Text('図形に整形'),
+              ),
+            ],
             if (restoreTarget != null)
               OutlinedButton.icon(
                 key: const ValueKey('restore-handwriting'),
@@ -1463,8 +2291,10 @@ class _CanvasPageState extends State<CanvasPage> {
                   Text(p.label),
                 ],
               ),
-              onSelected: (p) =>
-                  _apply(closed, (o) => o.copyWith(shape: p.shape)),
+              onSelected: (p) => _apply(
+                closed,
+                (o) => o.copyWith(shape: p.shape, points: const []),
+              ),
               child: const Text('図形の変更', style: TextStyle(fontSize: 12)),
             ),
           _sectionTitle('配置'),
@@ -1673,6 +2503,18 @@ class _CanvasPageState extends State<CanvasPage> {
                 children: [
                   _toolButton(BoardTool.select, Icons.near_me_outlined, '選択'),
                   _toolButton(BoardTool.pen, Icons.edit_outlined, 'ペン'),
+                  if (_tool == BoardTool.pen)
+                    TextButton(
+                      key: const ValueKey('shape-assist'),
+                      onPressed: () => setState(() {
+                        _shapeAssist = !_shapeAssist;
+                        if (!_shapeAssist) _shapeSuggestion = null;
+                      }),
+                      child: Text(
+                        _shapeAssist ? '図形の提案: オン' : '図形の提案: オフ',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
                   _toolButton(
                     BoardTool.handwriting,
                     Icons.gesture,
@@ -1727,6 +2569,12 @@ class _CanvasPageState extends State<CanvasPage> {
                     tooltip: '画像を追加',
                     onPressed: _image,
                     icon: const Icon(Icons.add_photo_alternate_outlined),
+                  ),
+                  IconButton(
+                    key: const ValueKey('tool-record'),
+                    tooltip: '音声メモを録音',
+                    onPressed: _recording ? null : _startRecording,
+                    icon: const Icon(Icons.mic_none),
                   ),
                   const SizedBox(height: 32, child: VerticalDivider(width: 20)),
                   IconButton(
@@ -1836,7 +2684,7 @@ class _CanvasPageState extends State<CanvasPage> {
       return PopScope(
         canPop: false,
         onPopInvokedWithResult: (didPop, result) {
-          if (!didPop) widget.onBack();
+          if (!didPop) _back();
         },
         child: AbsorbPointer(
           absorbing: !widget.enabled,
@@ -1844,7 +2692,7 @@ class _CanvasPageState extends State<CanvasPage> {
             appBar: AppBar(
               leading: IconButton(
                 tooltip: 'ボード一覧へ',
-                onPressed: widget.onBack,
+                onPressed: _back,
                 icon: const Icon(Icons.arrow_back),
               ),
               titleSpacing: 0,
@@ -1979,9 +2827,14 @@ class _CanvasPageState extends State<CanvasPage> {
                                     style: _style,
                                     eraserMode: _eraserMode,
                                     snap: _snap,
-                                    onStroke: (stroke) => setState(
-                                      () => _pendingInk.add(stroke.id),
-                                    ),
+                                    onStroke: (stroke) {
+                                      setState(
+                                        () => _pendingInk.add(stroke.id),
+                                      );
+                                      _guessInk();
+                                    },
+                                    onPenStroke: _penStroke,
+                                    onSecondaryTap: _secondaryTap,
                                     fingerDrawing: _fingerDrawing,
                                     transform: _view,
                                     onTransform: () => setState(() {}),
@@ -2050,6 +2903,78 @@ class _CanvasPageState extends State<CanvasPage> {
                                 ),
                               ),
                             ),
+                            if (_recording || _playingId != null)
+                              Positioned(
+                                bottom: 72,
+                                left: 0,
+                                right: 0,
+                                child: Center(child: _mediaPanel()),
+                              ),
+                            if (_tool == BoardTool.pen &&
+                                _shapeSuggestion != null &&
+                                _shapeSuggestion!.strokes.every(_unchanged))
+                              Positioned(
+                                top: 16,
+                                left: 0,
+                                right: 0,
+                                child: Center(
+                                  child: Material(
+                                    color: Colors.white,
+                                    elevation: 3,
+                                    borderRadius: BorderRadius.circular(24),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(4),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          FilledButton.icon(
+                                            key: const ValueKey('accept-shape'),
+                                            onPressed: _acceptShapeSuggestion,
+                                            icon: const Icon(
+                                              Icons.auto_fix_high,
+                                              size: 18,
+                                            ),
+                                            label: Text(
+                                              '${_shapeSuggestion!.result.best!.label}に整形',
+                                            ),
+                                          ),
+                                          if (_shapeSuggestion!
+                                                  .result
+                                                  .candidates
+                                                  .length >
+                                              1)
+                                            OutlinedButton(
+                                              key: const ValueKey(
+                                                'accept-shape-alt',
+                                              ),
+                                              onPressed: () =>
+                                                  _acceptShapeSuggestion(
+                                                    alternative: true,
+                                                  ),
+                                              child: Text(
+                                                '${_shapeSuggestion!.result.candidates[1].label}に整形',
+                                              ),
+                                            ),
+                                          TextButton(
+                                            key: const ValueKey('more-shapes'),
+                                            onPressed: () =>
+                                                _tidyShape(suggestion: true),
+                                            child: const Text('候補…'),
+                                          ),
+                                          IconButton(
+                                            tooltip: '線のまま残す',
+                                            onPressed: _dismissShapeSuggestion,
+                                            icon: const Icon(
+                                              Icons.close,
+                                              size: 18,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
                             if (_tool == BoardTool.handwriting &&
                                 _pendingStrokes.isNotEmpty)
                               Positioned(
@@ -2066,7 +2991,38 @@ class _CanvasPageState extends State<CanvasPage> {
                                       child: Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
-                                          FilledButton.icon(
+                                          if (_currentInkGuess case final guess?
+                                              when guess.isNotEmpty)
+                                            FilledButton.icon(
+                                              key: const ValueKey(
+                                                'accept-handwriting',
+                                              ),
+                                              onPressed: _acceptHandwriting,
+                                              icon: const Icon(
+                                                Icons.text_fields,
+                                                size: 18,
+                                              ),
+                                              label: ConstrainedBox(
+                                                constraints:
+                                                    const BoxConstraints(
+                                                      maxWidth: 240,
+                                                    ),
+                                                child: Text(
+                                                  '「${guess.first}」に変換',
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                ),
+                                              ),
+                                            )
+                                          else if (_inkMatches(_inkGuess) &&
+                                              _inkGuess!.result == null)
+                                            const Padding(
+                                              padding: EdgeInsets.symmetric(
+                                                horizontal: 12,
+                                              ),
+                                              child: Text('認識中…'),
+                                            ),
+                                          TextButton(
                                             key: const ValueKey(
                                               'convert-pending',
                                             ),
@@ -2074,12 +3030,8 @@ class _CanvasPageState extends State<CanvasPage> {
                                                 _convertHandwriting(
                                                   pending: true,
                                                 ),
-                                            icon: const Icon(
-                                              Icons.text_fields,
-                                              size: 18,
-                                            ),
-                                            label: Text(
-                                              '文字に変換 (${_pendingStrokes.length}画)',
+                                            child: Text(
+                                              '候補… (${_pendingStrokes.length}画)',
                                             ),
                                           ),
                                           IconButton(

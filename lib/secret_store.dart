@@ -5,7 +5,12 @@ import 'dart:io';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/services.dart';
 import 'package:win32/win32.dart'
-    show CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData, LocalFree;
+    show
+        CRYPT_INTEGER_BLOB,
+        CryptProtectData,
+        CryptUnprotectData,
+        HLOCAL,
+        LocalFree;
 
 /// Storage for refresh tokens and client secrets.
 abstract class SecretStore {
@@ -50,25 +55,9 @@ class DpapiCipher implements SecretCipher {
         ..cbData = data.length
         ..pbData = bytes;
       final ok = encrypt
-          ? CryptProtectData(
-              input,
-              nullptr,
-              nullptr,
-              nullptr,
-              nullptr,
-              _uiForbidden,
-              output,
-            )
-          : CryptUnprotectData(
-              input,
-              nullptr,
-              nullptr,
-              nullptr,
-              nullptr,
-              _uiForbidden,
-              output,
-            );
-      if (ok == 0) {
+          ? CryptProtectData(input, null, null, null, _uiForbidden, output)
+          : CryptUnprotectData(input, null, null, null, _uiForbidden, output);
+      if (!ok.value) {
         throw const FileSystemException('資格情報を暗号化/復号できません。');
       }
       try {
@@ -76,7 +65,7 @@ class DpapiCipher implements SecretCipher {
           output.ref.pbData.asTypedList(output.ref.cbData),
         );
       } finally {
-        LocalFree(output.ref.pbData);
+        LocalFree(HLOCAL(output.ref.pbData));
       }
     } finally {
       calloc

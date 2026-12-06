@@ -87,11 +87,13 @@ class Device {
         return stored;
       },
       flushLocal: () async => true,
+      holdAdopt: (_) => hold,
     );
   }
   final state = SyncState();
   late final CloudSync sync;
   List<BoardDocument> documents = [];
+  bool hold = false;
 
   BoardDocument doc(String id) => documents.singleWhere((d) => d.id == id);
   void edit(String id, String name) => documents = [
@@ -243,6 +245,22 @@ void main() {
       await a.sync.sync();
       expect(a.doc(board.id).name, 'B edit');
       expect(a.documents, hasLength(1));
+    });
+
+    test('a held open board is replaced only once released', () async {
+      final board = BoardDocument.empty(name: 'A');
+      a.documents = [board];
+      await a.sync.sync();
+      await b.sync.sync();
+
+      b.edit(board.id, 'B edit');
+      await b.sync.sync(pull: false);
+      a.hold = true;
+      await a.sync.pull();
+      expect(a.doc(board.id).name, 'A');
+      a.hold = false;
+      await a.sync.pull();
+      expect(a.doc(board.id).name, 'B edit');
     });
 
     test('edits on both devices keep both versions', () async {

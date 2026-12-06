@@ -90,6 +90,24 @@ class DocumentStore {
     await pending.rename(target.path);
     if (await backup.exists()) await backup.delete();
   }
+
+  /// Removes board [id] from the board list. The files are moved to the
+  /// `trash` folder rather than erased so a mistaken deletion can be
+  /// recovered by hand.
+  Future<void> delete(String id) async {
+    final folder = Directory('${directory.path}${Platform.pathSeparator}trash');
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    for (final suffix in const ['.json', '.bak']) {
+      final file = _file(id, suffix);
+      if (!await file.exists()) continue;
+      await folder.create(recursive: true);
+      await file.rename(
+        '${folder.path}${Platform.pathSeparator}$stamp-$id$suffix',
+      );
+    }
+    final pending = _file(id, '.tmp');
+    if (await pending.exists()) await pending.delete();
+  }
 }
 
 class DocumentSaveQueue {
@@ -115,6 +133,14 @@ class DocumentSaveQueue {
       throw StateError('Cannot save a stale revision');
     }
     _pending[document.id] = document;
+    onStatus?.call();
+  }
+
+  /// Forgets unsaved changes of a board that is being deleted. Call after
+  /// [flush] completes so no write of it is in flight.
+  void discard(String id) {
+    _pending.remove(id);
+    _savedRevisions.remove(id);
     onStatus?.call();
   }
 

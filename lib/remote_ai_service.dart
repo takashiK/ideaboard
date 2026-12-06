@@ -71,6 +71,12 @@ the language of the request. Never return markdown fences.
   /// Human-readable provider name used in error messages.
   String get displayName;
 
+  static const transcriptionPrompt =
+      'Transcribe the speech in this audio verbatim in its original language. '
+      'Output only the transcript text, without any preface, explanation, '
+      'speaker labels or timestamps. If nothing intelligible is said, output '
+      'nothing.';
+
   void close();
 
   /// Sends [prompt] with [systemPrompt] and returns the model's JSON text.
@@ -283,7 +289,7 @@ the language of the request. Never return markdown fences.
     Map<String, Object?>? body,
     AICancellation cancellation,
     Duration timeout,
-  ) async {
+  ) {
     final request = http.AbortableRequest(
       method,
       uri,
@@ -294,6 +300,17 @@ the language of the request. Never return markdown fences.
         ..headers['content-type'] = 'application/json'
         ..body = jsonEncode(body);
     }
+    return sendRequest(client, request, cancellation, timeout);
+  }
+
+  /// Sends [request] (which must abort on [cancellation]) and returns the
+  /// decoded JSON success envelope, mapping failures to [AIServiceException].
+  Future<Map<String, dynamic>> sendRequest(
+    http.Client client,
+    http.BaseRequest request,
+    AICancellation cancellation,
+    Duration timeout,
+  ) async {
     try {
       // Non-streaming endpoints hold headers until generation finishes, so
       // the timeout must cover send() as well as the body read.
