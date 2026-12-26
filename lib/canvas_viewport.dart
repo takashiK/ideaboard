@@ -6,6 +6,7 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'ai_preview.dart';
 import 'board_controller.dart';
 import 'document.dart';
 import 'shape_geometry.dart';
@@ -52,8 +53,12 @@ class CanvasViewport extends StatefulWidget {
     this.onPenStroke,
     this.onSecondaryTap,
     this.enabled = true,
+    this.aiPreview,
   });
   final bool enabled;
+
+  /// An AI proposal shown in place of the page; editing is disabled.
+  final AIPreviewOverlay? aiPreview;
   final BoardController controller;
   final BoardTool tool;
   final ShapePreset preset;
@@ -131,7 +136,11 @@ class _CanvasViewportState extends State<CanvasViewport> {
       oldWidget.controller.removeListener(_changed);
       board.addListener(_changed);
     }
-    if (oldWidget.tool != widget.tool || !widget.enabled) _cancel();
+    if (oldWidget.tool != widget.tool ||
+        !widget.enabled ||
+        (oldWidget.aiPreview == null && widget.aiPreview != null)) {
+      _cancel();
+    }
   }
 
   void _changed() {
@@ -342,6 +351,13 @@ class _CanvasViewportState extends State<CanvasViewport> {
     }
     if (_pointer != null) return;
     _pointer = event.pointer;
+    // While an AI proposal is previewed the board is read-only; any drag
+    // pans so the user can inspect the result.
+    if (widget.aiPreview != null) {
+      _gestureTool = widget.tool;
+      _panning = true;
+      return;
+    }
     // kSecondaryButton is both the right mouse button and the stylus barrel
     // button (kPrimaryStylusButton).
     if (event.kind != PointerDeviceKind.touch &&
@@ -705,6 +721,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
       _space = event is! KeyUpEvent;
       return KeyEventResult.handled;
     }
+    if (widget.aiPreview != null) return KeyEventResult.ignored;
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
@@ -792,6 +809,58 @@ class _CanvasViewportState extends State<CanvasViewport> {
     }
   }
 
+  /// Paints [preview] read-only: only panning and zooming are possible.
+  Widget _previewBuild(Size size, AIPreviewOverlay preview) {
+    final area = view.visibleRect(size).inflate(32 / view.scale);
+    final visibleLayers = {
+      for (final layer in preview.page.layers)
+        if (layer.visible) layer.id,
+    };
+    bool shown(BoardObject o) =>
+        visibleLayers.contains(o.layerId) && o.bounds.overlaps(area);
+    return Focus(
+      focusNode: _focus,
+      onKeyEvent: _key,
+      onFocusChange: (focused) {
+        if (!focused) _space = false;
+      },
+      child: MouseRegion(
+        cursor: SystemMouseCursors.grab,
+        child: Listener(
+          key: const ValueKey('canvas-input'),
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: _down,
+          onPointerMove: _move,
+          onPointerUp: _up,
+          onPointerCancel: (event) {
+            _touches.remove(event.pointer);
+            if (event.pointer == _pointer) setState(_cancel);
+          },
+          onPointerSignal: _scroll,
+          child: Semantics(
+            label: 'AI操作案のプレビュー',
+            child: ClipRect(
+              child: CustomPaint(
+                size: size,
+                painter: BoardPainter(
+                  objects: preview.page.objects.where(shown).toList(),
+                  view: view,
+                  selection: const {},
+                  images: _images.images,
+                  ink: const [],
+                  color: widget.style.color,
+                  penWidth: widget.style.width,
+                  aiChanged: preview.changedIds,
+                  aiRemoved: preview.removed.where(shown).toList(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Map<String, List<BoardObject>> get _replacements {
     final result = <String, List<BoardObject>>{
       for (final o in _preview) o.id: [o],
@@ -805,6 +874,8 @@ class _CanvasViewportState extends State<CanvasViewport> {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
       final size = constraints.biggest;
+      final aiPreview = widget.aiPreview;
+      if (aiPreview != null) return _previewBuild(size, aiPreview);
       final objects = board.index
           .queryObjects(view.visibleRect(size).inflate(32 / view.scale))
           .where(board.isVisible)
@@ -939,6 +1010,8 @@ class BoardPainter extends CustomPainter {
     this.eraserRadius = 10,
     this.marquee,
     this.draft,
+    this.aiChanged = const {},
+    this.aiRemoved = const [],
   });
   final List<BoardObject> objects;
   final ViewTransform view;
@@ -957,6 +1030,11 @@ class BoardPainter extends CustomPainter {
   final double eraserRadius;
   final Rect? marquee;
   final BoardObject? draft;
+
+  /// AI preview: objects the proposal creates or changes are outlined, and
+  /// the ones it deletes are drawn faded with a red outline.
+  final Set<String> aiChanged;
+  final List<BoardObject> aiRemoved;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -997,6 +1075,30 @@ class BoardPainter extends CustomPainter {
     }
     if (ink.isNotEmpty) {
       paintInk(canvas, ink, Offset.zero, color, penWidth);
+    }
+    if (aiRemoved.isNotEmpty) {
+      for (final object in aiRemoved) {
+        canvas.saveLayer(
+          object.bounds.inflate(object.width + 8),
+          Paint()..color = const Color(0x55000000),
+        );
+        paintObject(canvas, object, images[object.id]);
+        canvas.restore();
+        _dashedRect(
+          canvas,
+          object.bounds.inflate(4 / view.scale),
+          const Color(0xffef4444),
+        );
+      }
+    }
+    for (final object in objects) {
+      if (aiChanged.contains(object.id)) {
+        _dashedRect(
+          canvas,
+          object.bounds.inflate(5 / view.scale),
+          const Color(0xff6366f1),
+        );
+      }
     }
     if (draft != null) paintObject(canvas, draft!, null);
     if (highlight != null) {
@@ -1045,6 +1147,35 @@ class BoardPainter extends CustomPainter {
       );
     }
     canvas.restore();
+  }
+
+  void _dashedRect(Canvas canvas, Rect rect, Color color) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5 / view.scale;
+    final dash = 6 / view.scale;
+    final corners = [
+      rect.topLeft,
+      rect.topRight,
+      rect.bottomRight,
+      rect.bottomLeft,
+      rect.topLeft,
+    ];
+    for (var i = 0; i < 4; i++) {
+      final a = corners[i];
+      final b = corners[i + 1];
+      final length = (b - a).distance;
+      if (length == 0) continue;
+      final step = (b - a) / length;
+      for (var d = 0.0; d < length; d += dash * 2) {
+        canvas.drawLine(
+          a + step * d,
+          a + step * math.min(length, d + dash),
+          paint,
+        );
+      }
+    }
   }
 
   static void paintInk(

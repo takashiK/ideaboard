@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show Rect;
 
 import 'package:http/http.dart' as http;
 
 import 'ai_service.dart';
 import 'document.dart';
+import 'shape_geometry.dart';
 
 /// Failure categories that indicate the provider's load state.
 enum AIFailureKind { overloaded, rateLimited, timeout, other }
@@ -26,32 +28,83 @@ class AIServiceException implements Exception {
 
 final aiModelNamePattern = RegExp(r'^[a-zA-Z0-9._-]{1,100}$');
 
+/// Up to 100 visible, unselected shapes, texts, connectors and groups in
+/// [viewport] that are sent as read-only context. Raw ink and media are
+/// never included.
+List<BoardObject> aiContextObjects(
+  BoardPage page,
+  Rect viewport,
+  Set<String> selectedIds,
+) {
+  final visible = {
+    for (final layer in page.layers)
+      if (layer.visible) layer.id,
+  };
+  return page.objects
+      .where(
+        (o) =>
+            !selectedIds.contains(o.id) &&
+            visible.contains(o.layerId) &&
+            (o.kind == ObjectKind.shape ||
+                o.kind == ObjectKind.text ||
+                o.kind == ObjectKind.connector ||
+                o.kind == ObjectKind.group) &&
+            o.bounds.inflate(1).overlaps(viewport),
+      )
+      .take(100)
+      .toList();
+}
+
 /// Shared request scoping and response validation for cloud LLM providers.
 /// The prompt contains only the explicitly selected objects; media payloads
 /// and unrelated pages are never sent.
 abstract class RemoteAIService implements AIService {
   static const systemPrompt = '''
-You are an assistant for a vector whiteboard. Return only a JSON object with
-the fields "explanation" (string), "replaceSources" (boolean) and
-"operations" (array). Each operation has "operation" ("create" or "update")
-and "object", a complete IdeaBoard BoardObject JSON object. Preserve all
-unchanged object fields. Updates may target only the supplied selected object
-IDs and may not update stroke, image, or audio objects.
+You are an assistant for a vector whiteboard (a drawing and architecture
+diagram tool). Return only a JSON object with the fields "explanation"
+(string), "understanding" (array), "replaceSources" (boolean) and
+"operations" (array). Each operation has "operation" ("create", "update" or
+"delete") and a short "label" in the language of the request that describes
+the change for a review list (for example "Camera を追加",
+"Camera → Server を接続"). "create" and "update" also have "object", a
+complete IdeaBoard BoardObject JSON object; preserve all unchanged object
+fields. "delete" has only "id". Updates and deletes may target only the
+supplied selected object IDs and may not target stroke, image, or audio
+objects. Before deleting an object, delete or update every selected object
+whose "children" or "sources" refer to it; a delete is rejected while an
+object you do not change still refers to it.
 
 BoardObject fields: id, kind, layer, x, y, w, h (world units, w/h >= 0),
 color and textColor (ARGB integers such as 4280759117 = 0xFF27334D), fill
 (ARGB integer or null), width (line width 0 < width <= 100), text, shape,
 points, data (null), sources (source object IDs), children, fontSize, dash,
 startHead, endHead, startId, endId.
-kind: stroke, text, shape, connector. shape: rectangle, ellipse, triangle,
-diamond, line, arrow, roundedRectangle, rightTriangle, parallelogram,
-trapezoid, pentagon, hexagon, octagon, star, plus, cloud, callout, cylinder,
-document, terminator, predefinedProcess, manualInput, curve, elbow.
-dash: solid, dashed, dotted, dashDot, longDash. startHead/endHead: none,
-arrow, triangle, circle, diamond. A stroke is a freehand polyline: its points
-are [{"x":..,"y":..}] relative to the object's x/y (0..w, 0..h), and it needs
-at least 2 points. Use strokes with many points for smooth artistic curves,
-and shapes with fill colours for filled areas.
+kind: stroke, text, shape, connector, group. shape: rectangle, ellipse,
+triangle, diamond, line, arrow, roundedRectangle, rightTriangle,
+parallelogram, trapezoid, pentagon, hexagon, octagon, star, plus, cloud,
+callout, cylinder, document, terminator, predefinedProcess, manualInput,
+curve, elbow. dash: solid, dashed, dotted, dashDot, longDash.
+startHead/endHead: none, arrow, triangle, circle, diamond. A stroke is a
+freehand polyline: its points are [{"x":..,"y":..}] relative to the object's
+x/y (0..w, 0..h), and it needs at least 2 points. Use strokes with many
+points for smooth artistic curves, and shapes with fill colours for filled
+areas. A line, arrow, curve or elbow shape (or a connector) goes from its
+first point to its last point; set "startId"/"endId" to the IDs of the
+objects it connects and the app glues the ends to their outlines. A group
+lists its member IDs in "children". Put a label inside a shape with the
+shape's "text" instead of a separate text object.
+
+"understanding" lists what existing objects mean, as
+[{"id": object ID, "meaning": short description}], for example a box with a
+lens drawn in it is "カメラ". Include it when the user asks to explain,
+structure or tidy the diagram. "relations" in the input describe which
+selected objects lie inside which selected shapes.
+
+To structure or tidy a diagram (for example "システム構成図として整理",
+"フローチャートにして", "整列して"): infer the meaning of each element, use
+consistent shapes and sizes for elements of the same role, align them on a
+grid with even spacing, connect related elements with arrows that use
+"startId"/"endId", put text inside shapes, and group related elements.
 
 Selected strokes are the user's raw handwriting. When the user asks to
 transform, redraw, clean up, stylise or regenerate them (for example "変形して",
@@ -60,12 +113,24 @@ requested result at about the same place, put the IDs of the strokes they
 replace in each new object's "sources", and set "replaceSources" to true so
 the app hides the original ink (the user can restore it later). Set
 "replaceSources" to false when the new objects should be added next to the
-original. New objects must use a unique id and an editable, visible layer ID
-from the supplied list. Do not invent layer IDs. Keep all coordinates finite.
-Do not create or modify any object unless the user's request asks for it. If
-the request cannot be done within these rules, return an empty "operations"
-array and explain why in the language of the request. Write "explanation" in
-the language of the request. Never return markdown fences.
+original.
+
+"contextObjects" are other objects visible on screen. They are read-only:
+never update or delete them, but new connectors may attach to them with
+"startId"/"endId" and new objects may be placed relative to them. When the
+request names an element (for example "Camera") use the context or selected
+object whose text or meaning matches. Place new objects inside
+"placementArea" when it is given, avoiding overlaps. "previousProposal", when
+present, is your earlier answer that the user wants changed; return a
+complete new answer that applies the follow-up request to it.
+
+New objects must use a unique id and an editable, visible layer ID from the
+supplied list. Do not invent layer IDs. Keep all coordinates finite. Do not
+create, modify or delete any object unless the user's request asks for it.
+If the request cannot be done within these rules, return an empty
+"operations" array and explain why in the language of the request. Write
+"explanation", "label" and "meaning" in the language of the request. Never
+return markdown fences.
 ''';
 
   /// Human-readable provider name used in error messages.
@@ -121,7 +186,8 @@ the language of the request. Never return markdown fences.
     final selected = page.single.objects
         .where((object) => request.selectedIds.contains(object.id))
         .toList();
-    if (selected.isEmpty || selected.length > 30) {
+    final viewport = request.viewport;
+    if (selected.length > 30 || (selected.isEmpty && viewport == null)) {
       throw const AIServiceException('選択するオブジェクトは1〜30個にしてください。');
     }
     if (selected.any(
@@ -146,20 +212,53 @@ the language of the request. Never return markdown fences.
           ],
         },
     ];
+    final context = viewport == null
+        ? const <BoardObject>[]
+        : aiContextObjects(page.single, viewport, request.selectedIds);
+    final previous = request.previous;
     final content = jsonEncode({
       'request': prompt,
       'document': {'id': request.document.id, 'name': request.document.name},
       'page': {'id': request.pageId, 'name': page.single.name},
       'editableLayerIds': layers,
       'selectedObjects': selectedJson,
+      if (selected.length > 1) 'relations': _relations(selected),
+      if (viewport != null)
+        'placementArea': {
+          'x': viewport.left.roundToDouble(),
+          'y': viewport.top.roundToDouble(),
+          'w': viewport.width.roundToDouble(),
+          'h': viewport.height.roundToDouble(),
+        },
+      if (context.isNotEmpty)
+        'contextObjects': [for (final o in context) _summary(o)],
+      if (previous != null)
+        'previousProposal': {
+          'explanation': previous.explanation,
+          'operations': [
+            for (final operation in previous.operations)
+              operation.kind == AIOperationKind.delete
+                  ? {'operation': 'delete', 'id': operation.object.id}
+                  : {
+                      'operation': operation.kind.name,
+                      'label': ?operation.label,
+                      'object': _summary(operation.object),
+                    },
+          ],
+        },
       'responseFormat': {
         'explanation': 'string',
+        'understanding': [
+          {'id': 'existing object ID', 'meaning': 'string'},
+        ],
         'replaceSources': 'boolean',
         'operations': [
           {
             'operation': 'create or update',
+            'label': 'string',
             'object': 'complete BoardObject JSON',
           },
+          {'operation': 'delete', 'label': 'string', 'id': 'selected ID'},
         ],
       },
     });
@@ -171,24 +270,10 @@ the language of the request. Never return markdown fences.
     final decoded = decodeJson(text);
     if (decoded is! Map<String, dynamic> ||
         decoded['explanation'] is! String ||
-        decoded['operations'] is! List) {
+        decoded['operations'] is! List ||
+        (decoded['understanding'] != null &&
+            decoded['understanding'] is! List)) {
       throw const AIServiceException('AI応答のJSON形式が不正です。');
-    }
-    final rawOperations = decoded['operations'] as List;
-    final operations = <AIOperation>[];
-    for (var i = 0; i < rawOperations.length; i++) {
-      final operation = rawOperations[i];
-      if (operation is! Map<String, dynamic>) {
-        throw const AIServiceException('AI操作案の形式が不正です。');
-      }
-      try {
-        operations.add(AIOperation.fromJson(_withInkDefaults(operation)));
-      } on FormatException catch (error) {
-        throw AIServiceException(
-          'AI操作案の${i + 1}件目を読み込めません: ${error.message}\n'
-          '依頼内容を変えるか、もう一度試してください。',
-        );
-      }
     }
     final allowedUpdateIds = {
       for (final object in selected)
@@ -197,6 +282,38 @@ the language of the request. Never return markdown fences.
             object.kind != ObjectKind.audio)
           object.id,
     };
+    final rawOperations = decoded['operations'] as List;
+    final operations = <AIOperation>[];
+    for (var i = 0; i < rawOperations.length; i++) {
+      final operation = rawOperations[i];
+      if (operation is! Map<String, dynamic>) {
+        throw const AIServiceException('AI操作案の形式が不正です。');
+      }
+      try {
+        if (operation['operation'] == 'delete') {
+          final object = operation['object'];
+          final id = operation['id'] ?? (object is Map ? object['id'] : null);
+          final target = selected.where((o) => o.id == id).firstOrNull;
+          if (target == null || !allowedUpdateIds.contains(target.id)) {
+            throw const AIServiceException('AIが選択範囲外のオブジェクトを削除しようとしました。');
+          }
+          operations.add(
+            AIOperation(
+              AIOperationKind.delete,
+              target,
+              label: parseAILabel(operation['label']),
+            ),
+          );
+          continue;
+        }
+        operations.add(AIOperation.fromJson(_withInkDefaults(operation)));
+      } on FormatException catch (error) {
+        throw AIServiceException(
+          'AI操作案の${i + 1}件目を読み込めません: ${error.message}\n'
+          '依頼内容を変えるか、もう一度試してください。',
+        );
+      }
+    }
     if (operations.any(
       (operation) =>
           operation.kind == AIOperationKind.update &&
@@ -222,6 +339,7 @@ the language of the request. Never return markdown fences.
           operations[i] = AIOperation(
             operation.kind,
             operation.object.copyWith(sourceIds: selectedInk),
+            label: operation.label,
           );
         }
       }
@@ -232,6 +350,10 @@ the language of the request. Never return markdown fences.
           ...operation.object.sourceIds,
     };
     final replaceableIds = selectedInk.where(linked.contains).toSet();
+    final known = {
+      for (final o in selected) o.id,
+      for (final o in context) o.id,
+    };
     return AIProposal(
       documentId: request.document.id,
       pageId: request.pageId,
@@ -241,7 +363,57 @@ the language of the request. Never return markdown fences.
       allowedUpdateIds: allowedUpdateIds,
       replaceableIds: replaceableIds,
       replaceSources: replace == true && replaceableIds.isNotEmpty,
+      understanding: [
+        for (final item in (decoded['understanding'] as List? ?? const []))
+          if (AIInterpretation.tryParse(item) case final parsed?
+              when known.contains(parsed.id))
+            parsed,
+      ].take(100).toList(),
     );
+  }
+
+  /// A compact, read-only description of [object] for context.
+  static Map<String, Object?> _summary(BoardObject object) {
+    final b = object.bounds;
+    return {
+      'id': object.id,
+      'kind': object.kind.name,
+      if (object.kind == ObjectKind.shape) 'shape': object.shape.name,
+      if (object.text.isNotEmpty) 'text': clipAIText(object.text, 200),
+      'x': b.left.roundToDouble(),
+      'y': b.top.roundToDouble(),
+      'w': b.width.roundToDouble(),
+      'h': b.height.roundToDouble(),
+      'startId': ?object.startId,
+      'endId': ?object.endId,
+      if (object.childIds.isNotEmpty) 'children': object.childIds,
+    };
+  }
+
+  /// Containment of selected objects in the smallest enclosing selected
+  /// closed shape, which hints at structure such as "camera inside room".
+  static List<Map<String, String>> _relations(List<BoardObject> selected) {
+    final containers = selected.where(isClosedShape).toList();
+    final result = <Map<String, String>>[];
+    for (final object in selected) {
+      BoardObject? best;
+      for (final c in containers) {
+        if (c.id == object.id ||
+            !c.bounds.inflate(1).contains(object.bounds.topLeft) ||
+            !c.bounds.inflate(1).contains(object.bounds.bottomRight) ||
+            c.bounds.width * c.bounds.height <=
+                object.bounds.width * object.bounds.height) {
+          continue;
+        }
+        if (best == null ||
+            c.bounds.width * c.bounds.height <
+                best.bounds.width * best.bounds.height) {
+          best = c;
+        }
+      }
+      if (best != null) result.add({'id': object.id, 'insideOf': best.id});
+    }
+    return result;
   }
 
   /// The model only receives `{x, y}` per ink point, so fill in the metadata

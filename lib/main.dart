@@ -13,6 +13,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:win32/win32.dart' show WindowsException;
 
 import 'ai_assistant.dart';
+import 'ai_preview.dart';
 import 'ai_service.dart';
 import 'background_sync.dart';
 import 'board_controller.dart';
@@ -916,8 +917,17 @@ class _CanvasPageState extends State<CanvasPage> {
   late final AppLifecycleListener _lifecycle = AppLifecycleListener(
     // A memo in progress is kept when the app goes to the background
     // (Android does not allow microphone use there).
-    onPause: () => unawaited(_stopRecording(save: true)),
+    onPause: () {
+      unawaited(_stopRecording(save: true));
+      unawaited(_stopVoiceCommand(cancel: true));
+    },
   );
+  late final AISession _ai;
+  bool _desktop = false;
+
+  /// Audio of the spoken AI command being recorded; completes on stop.
+  Completer<Uint8List?>? _commandAudio;
+  Timer? _commandTimer;
 
   @override
   void initState() {
@@ -925,12 +935,25 @@ class _CanvasPageState extends State<CanvasPage> {
     _board = BoardController(widget.document);
     _lastRevision = widget.document.revision;
     _board.addListener(_changed);
+    _ai = AISession(_board)..addListener(_aiChanged);
     _lifecycle;
     widget.onFinishHook?.call(_hooks, true);
   }
 
-  Future<void> _finishPending() => _stopRecording(save: true);
-  bool _mediaBusy() => _recording || _recordingBusy || _stopping != null;
+  void _aiChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _finishPending() async {
+    await _stopVoiceCommand(cancel: true);
+    await _stopRecording(save: true);
+  }
+
+  bool _mediaBusy() =>
+      _recording ||
+      _recordingBusy ||
+      _stopping != null ||
+      _commandAudio != null;
   PageHooks get _hooks => (finish: _finishPending, busy: _mediaBusy);
 
   void _changed() {
@@ -947,18 +970,25 @@ class _CanvasPageState extends State<CanvasPage> {
   void dispose() {
     _shapeSuggestionTimer?.cancel();
     _recordingTicker?.cancel();
+    _commandTimer?.cancel();
     _lifecycle.dispose();
     unawaited(_playerDone?.cancel());
     // Normal exits stop and save via _back(); this only releases devices.
     final recorder = _recorder;
     if (recorder != null) {
-      final Future<void> release = _recording
+      final Future<void> release = _recording || _commandAudio != null
           ? recorder.cancel()
           : _stopping ?? Future<void>.value();
       unawaited(release.whenComplete(recorder.dispose));
     }
+    if (_commandAudio case final pending? when !pending.isCompleted) {
+      pending.complete(null);
+    }
     unawaited(_player?.dispose());
     widget.onFinishHook?.call(_hooks, false);
+    _ai
+      ..removeListener(_aiChanged)
+      ..dispose();
     _board.removeListener(_changed);
     _board.dispose();
     super.dispose();
@@ -1398,7 +1428,7 @@ class _CanvasPageState extends State<CanvasPage> {
   }
 
   Future<void> _startRecording() async {
-    if (_recording || _recordingBusy || _stopping != null) return;
+    if (_mediaBusy()) return;
     if (_board.activeLayerId == null) {
       widget.onError(StateError('表示中の編集可能なレイヤーがありません。'));
       return;
@@ -1588,6 +1618,201 @@ class _CanvasPageState extends State<CanvasPage> {
       );
     } finally {
       transcriber.close();
+    }
+  }
+
+  Rect? _visibleWorld() =>
+      _canvasSize.isEmpty ? null : _view.visibleRect(_canvasSize);
+
+  /// AI Command mode (§7.2): records a spoken command, then shows what was
+  /// recognised for review. Returns the confirmed text.
+  Future<String?> _voiceCommand() async {
+    if (_mediaBusy()) {
+      widget.onError(StateError('録音中・処理中の音声があります。終わってから操作してください。'));
+      return null;
+    }
+    final completer = Completer<Uint8List?>();
+    _commandAudio = completer;
+    final Uint8List? audio;
+    try {
+      final recorder = _recorder ??=
+          widget.voiceRecorder ?? PlatformVoiceRecorder();
+      if (!await recorder.hasPermission()) {
+        throw StateError('マイクを使用できません。端末の設定でマイクを許可するか、指示を文字で入力してください。');
+      }
+      await _stopPlayback();
+      await recorder.start();
+      if (!mounted || completer.isCompleted) {
+        await recorder.cancel();
+        return null;
+      }
+      _commandTimer = Timer(maxVoiceCommandLength, _stopVoiceCommand);
+      _ai.listening = true;
+      audio = await completer.future;
+    } on StateError catch (error) {
+      widget.onError(error);
+      return null;
+    } on Exception catch (error) {
+      widget.onError(StateError('録音を開始できません: $error'));
+      return null;
+    } finally {
+      _commandTimer?.cancel();
+      _commandTimer = null;
+      if (identical(_commandAudio, completer)) _commandAudio = null;
+      if (mounted) _ai.listening = false;
+    }
+    if (audio == null || audio.isEmpty || !mounted) return null;
+    final AudioTranscriber? transcriber;
+    try {
+      transcriber =
+          await (widget.transcriber?.call() ??
+              savedTranscriber(widget.secrets));
+    } on Exception catch (error) {
+      widget.onError(StateError('AI設定を読み込めません: $error'));
+      return null;
+    }
+    if (transcriber == null) {
+      widget.onError(StateError('音声コマンドにはAIの接続設定が必要です。'));
+      return null;
+    }
+    if (!mounted) {
+      transcriber.close();
+      return null;
+    }
+    try {
+      return await showTranscriptionDialog(
+        context,
+        transcriber: transcriber,
+        memoLabel: '音声コマンド',
+        audio: audio,
+        title: '音声コマンド（認識内容の確認）',
+        applyLabel: 'この内容でAIに依頼',
+      );
+    } finally {
+      transcriber.close();
+    }
+  }
+
+  /// Ends the spoken command; [cancel] discards the audio.
+  Future<void> _stopVoiceCommand({bool cancel = false}) async {
+    final completer = _commandAudio;
+    if (completer == null || completer.isCompleted) return;
+    _commandTimer?.cancel();
+    final recorder = _recorder;
+    Uint8List? audio;
+    try {
+      if (recorder != null) {
+        if (cancel) {
+          await recorder.cancel();
+        } else {
+          audio = await recorder.stop();
+        }
+      }
+    } on Exception catch (error) {
+      widget.onError(StateError('録音を終了できません: $error'));
+    }
+    if (!completer.isCompleted) completer.complete(audio);
+  }
+
+  /// Status of AI work that stays visible when the AI panel is closed.
+  Widget? _aiBanner() {
+    final Widget content;
+    if (_ai.listening) {
+      content = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.mic, color: Colors.red),
+          const SizedBox(width: 8),
+          const Text('音声コマンドを録音中'),
+          const SizedBox(width: 8),
+          FilledButton.tonal(
+            key: const ValueKey('ai-banner-voice-stop'),
+            onPressed: _stopVoiceCommand,
+            child: const Text('停止'),
+          ),
+        ],
+      );
+    } else if (_ai.previewing) {
+      final operations = _ai.effective?.operations.length ?? 0;
+      content = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.auto_awesome, color: Color(0xff6366f1)),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              'AIプレビュー • $operations件の操作',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            key: const ValueKey('ai-banner-reject'),
+            onPressed: _ai.reject,
+            child: const Text('拒否'),
+          ),
+          TextButton(
+            key: const ValueKey('ai-banner-edit'),
+            onPressed: _editProposal,
+            child: const Text('修正'),
+          ),
+          FilledButton(
+            key: const ValueKey('ai-banner-apply'),
+            onPressed: _ai.applyError == null ? _ai.apply : null,
+            child: const Text('適用'),
+          ),
+        ],
+      );
+    } else if (_ai.busy && !_aiPanelVisible) {
+      content = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const SizedBox.square(
+            dimension: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          const SizedBox(width: 8),
+          const Text('AIが処理中…'),
+          TextButton(onPressed: _ai.cancel, child: const Text('キャンセル')),
+        ],
+      );
+    } else if (_ai.proposal != null && !_aiPanelVisible) {
+      content = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.auto_awesome, color: Color(0xff6366f1)),
+          const SizedBox(width: 8),
+          const Text('AIの操作案があります'),
+          TextButton(
+            key: const ValueKey('ai-banner-review'),
+            onPressed: _editProposal,
+            child: const Text('確認'),
+          ),
+        ],
+      );
+    } else {
+      return null;
+    }
+    return Material(
+      color: Colors.white,
+      elevation: 3,
+      borderRadius: BorderRadius.circular(24),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        child: content,
+      ),
+    );
+  }
+
+  bool get _aiPanelVisible => _rightPanel && _desktop;
+
+  /// Leaves the canvas preview and opens the proposal for review (§10.1).
+  void _editProposal() {
+    _ai.showPreview(false);
+    if (_desktop) {
+      setState(() => _rightPanel = true);
+    } else {
+      unawaited(_showAI());
     }
   }
 
@@ -1789,16 +2014,41 @@ class _CanvasPageState extends State<CanvasPage> {
   }
 
   Future<void> _showAI() async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (context) => SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(24),
-          child: AIAssistantPanel(controller: _board, secrets: widget.secrets),
-        ),
-      ),
-    );
+    BuildContext? sheet;
+    // Previewing on the canvas needs the sheet out of the way.
+    void closeForPreview() {
+      final context = sheet;
+      if (_ai.previewing && context != null && context.mounted) {
+        sheet = null;
+        Navigator.pop(context);
+      }
+    }
+
+    _ai.addListener(closeForPreview);
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (context) {
+          sheet = context;
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: AIAssistantPanel(
+                controller: _board,
+                secrets: widget.secrets,
+                session: _ai,
+                viewport: _visibleWorld,
+                onVoiceCommand: _voiceCommand,
+                onStopVoiceCommand: _stopVoiceCommand,
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _ai.removeListener(closeForPreview);
+    }
   }
 
   Future<void> _deletePage(BoardPage page) async {
@@ -2680,6 +2930,7 @@ class _CanvasPageState extends State<CanvasPage> {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
       final desktop = constraints.maxWidth >= 1100;
+      _desktop = desktop;
       final phone = constraints.maxWidth < 600;
       return PopScope(
         canPop: false,
@@ -2840,10 +3091,18 @@ class _CanvasPageState extends State<CanvasPage> {
                                     onTransform: () => setState(() {}),
                                     onEditText: _editText,
                                     onError: widget.onError,
+                                    aiPreview: _ai.overlay,
                                   );
                                 },
                               ),
                             ),
+                            if (_aiBanner() case final banner?)
+                              Positioned(
+                                top: 56,
+                                left: 16,
+                                right: 16,
+                                child: Center(child: banner),
+                              ),
                             Positioned(
                               left: 16,
                               top: 16,
@@ -3076,6 +3335,10 @@ class _CanvasPageState extends State<CanvasPage> {
                                 AIAssistantPanel(
                                   controller: _board,
                                   secrets: widget.secrets,
+                                  session: _ai,
+                                  viewport: _visibleWorld,
+                                  onVoiceCommand: _voiceCommand,
+                                  onStopVoiceCommand: _stopVoiceCommand,
                                 ),
                               ],
                             ),

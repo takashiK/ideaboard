@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:ideaboard/ai_preview.dart';
 import 'package:ideaboard/ai_service.dart';
 import 'package:ideaboard/board_controller.dart';
 import 'package:ideaboard/canvas_viewport.dart';
@@ -443,6 +444,168 @@ void main() {
     );
 
     expect(() => proposal.preview(controller), throwsStateError);
+  });
+
+  test('AI delete and partial apply leave no dangling references', () {
+    final controller = BoardController(BoardDocument.empty());
+    addTearDown(controller.dispose);
+    BoardObject box(String id, double x) => BoardObject(
+      id: id,
+      kind: ObjectKind.shape,
+      bounds: Rect.fromLTWH(x, 0, 100, 100),
+    );
+    final line = withLinePoints(
+      BoardObject(
+        id: 'line',
+        kind: ObjectKind.shape,
+        shape: ShapeKind.line,
+        bounds: Rect.zero,
+        startId: 'a',
+        endId: 'b',
+      ),
+      const [Offset(100, 50), Offset(300, 50)],
+    );
+    final group = BoardObject(
+      id: 'group',
+      kind: ObjectKind.group,
+      bounds: const Rect.fromLTWH(0, 0, 400, 100),
+      childIds: const ['a', 'b'],
+    );
+    controller.addObjects([box('a', 0), box('b', 300), line, group]);
+    final proposal = AIProposal(
+      documentId: controller.document.id,
+      pageId: controller.page.id,
+      baseRevision: controller.document.revision,
+      explanation: 'restructure',
+      allowedUpdateIds: {'a', 'b', 'line', 'group'},
+      operations: [
+        AIOperation(AIOperationKind.delete, box('b', 300), label: 'remove b'),
+        AIOperation(
+          AIOperationKind.update,
+          box('a', 0).translated(const Offset(0, 200)),
+        ),
+        AIOperation(
+          AIOperationKind.create,
+          rectangle('note', sources: ['a']),
+          label: 'note',
+        ),
+        AIOperation(AIOperationKind.update, group),
+      ],
+      understanding: [AIInterpretation('a', 'server')],
+    );
+    final decoded = AIProposal.fromJson(
+      jsonDecode(jsonEncode(proposal.toJson())) as Map<String, dynamic>,
+    );
+    expect(decoded.operations.first.kind, AIOperationKind.delete);
+    expect(decoded.operations.first.label, 'remove b');
+    expect(decoded.understanding.single.meaning, 'server');
+
+    final preview = decoded.preview(controller).pages.single.objects;
+    final byId = {for (final o in preview) o.id: o};
+    expect(byId.containsKey('b'), isFalse);
+    expect(byId['group']!.childIds, ['a']);
+    expect(byId['line']!.endId, isNull);
+    expect(byId['line']!.startId, 'a');
+    // The line start follows the moved shape.
+    expect(lineControlPoints(byId['line']!).first.dy, greaterThan(200));
+    expect(controller.page.objects.any((o) => o.id == 'b'), isTrue);
+
+    // Leaving out the update keeps 'a' where it was; leaving out the create
+    // drops it entirely.
+    final partial = decoded.without({1, 2});
+    expect(
+      [for (final o in partial.operations) o.kind],
+      [AIOperationKind.delete, AIOperationKind.update],
+    );
+    // The group still lists 'b', so it must be part of the proposal.
+    expect(() => decoded.without({3}).preview(controller), throwsStateError);
+    final kept = {
+      for (final o in partial.preview(controller).pages.single.objects) o.id: o,
+    };
+    expect(kept.containsKey('note'), isFalse);
+    expect(lineControlPoints(kept['line']!).first.dy, closeTo(50, 1));
+    partial.apply(controller);
+    expect(controller.page.objects.any((o) => o.id == 'b'), isFalse);
+    controller.undo();
+    expect(controller.page.objects.any((o) => o.id == 'b'), isTrue);
+  });
+
+  test(
+    'AI session previews, applies chosen operations and goes stale',
+    () async {
+      final board = BoardController(BoardDocument.empty());
+      addTearDown(board.dispose);
+      final session = AISession(board);
+      addTearDown(session.dispose);
+      board.addObjects([rectangle('old')]);
+      AIProposal proposal() => AIProposal(
+        documentId: board.document.id,
+        pageId: board.page.id,
+        baseRevision: board.document.revision,
+        explanation: 'replace',
+        allowedUpdateIds: {'old'},
+        operations: [
+          AIOperation(AIOperationKind.create, rectangle('new', x: 300)),
+          AIOperation(AIOperationKind.delete, rectangle('old')),
+        ],
+      );
+
+      final pending = Completer<AIProposal>();
+      final running = session.propose((_) => pending.future);
+      expect(session.busy, isTrue);
+      session.cancel();
+      pending.complete(proposal());
+      await running;
+      expect(session.proposal, isNull);
+      expect(session.busy, isFalse);
+
+      await session.propose((_) async => proposal());
+      session.showPreview(true);
+      final overlay = session.overlay!;
+      expect(overlay.changedIds, {'new'});
+      expect([for (final o in overlay.removed) o.id], ['old']);
+      expect(board.page.objects.map((o) => o.id), ['old']);
+
+      session.toggle(1);
+      expect(session.overlay!.removed, isEmpty);
+      expect(session.apply(), isTrue);
+      expect(board.page.objects.map((o) => o.id).toSet(), {'old', 'new'});
+      expect(session.proposal, isNull);
+      board.undo();
+      expect(board.page.objects.map((o) => o.id), ['old']);
+
+      await session.propose((_) async => proposal());
+      session.showPreview(true);
+      board.addObjects([rectangle('other', x: 600)]);
+      expect(session.stale, isTrue);
+      expect(session.previewing, isFalse);
+      expect(session.apply(), isFalse);
+    },
+  );
+
+  test('AI cannot delete raw ink or unselected objects', () {
+    final controller = BoardController(BoardDocument.empty());
+    addTearDown(controller.dispose);
+    final ink = BoardObject(
+      id: 'ink',
+      kind: ObjectKind.stroke,
+      bounds: const Rect.fromLTWH(0, 0, 10, 10),
+      points: [const InkPoint(Offset.zero), const InkPoint(Offset(10, 10))],
+    );
+    controller.addObjects([ink, rectangle('other')]);
+    AIProposal deleting(BoardObject target) => AIProposal(
+      documentId: controller.document.id,
+      pageId: controller.page.id,
+      baseRevision: controller.document.revision,
+      explanation: 'delete',
+      allowedUpdateIds: {'ink'},
+      operations: [AIOperation(AIOperationKind.delete, target)],
+    );
+    expect(() => deleting(ink).preview(controller), throwsStateError);
+    expect(
+      () => deleting(rectangle('other')).preview(controller),
+      throwsStateError,
+    );
   });
 
   test('Store saves, replaces and recovers interrupted replacement without data loss', () async {

@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'ai_health.dart';
+import 'ai_preview.dart';
 import 'ai_service.dart';
 import 'board_controller.dart';
 import 'document.dart';
@@ -20,14 +21,52 @@ class AIAssistantPanel extends StatefulWidget {
     super.key,
     required this.controller,
     required this.secrets,
+    required this.session,
+    this.viewport,
+    this.onVoiceCommand,
+    this.onStopVoiceCommand,
   });
 
   final BoardController controller;
   final SecretStore secrets;
+  final AISession session;
+
+  /// The visible world area; with no selection the request becomes an AI
+  /// command for this area.
+  final Rect? Function()? viewport;
+
+  /// Records and transcribes a spoken command; returns the reviewed text.
+  final Future<String?> Function()? onVoiceCommand;
+  final VoidCallback? onStopVoiceCommand;
 
   @override
   State<AIAssistantPanel> createState() => _AIAssistantPanelState();
 }
+
+/// Japanese name of [object]'s kind for review lists.
+String objectKindLabel(BoardObject object) => switch (object.kind) {
+  ObjectKind.stroke => '手書き線',
+  ObjectKind.text => 'テキスト',
+  ObjectKind.shape => '図形 (${object.shape.name})',
+  ObjectKind.connector => '接続線',
+  ObjectKind.image => '画像',
+  ObjectKind.group => 'グループ',
+  ObjectKind.audio => '音声',
+  ObjectKind.aiResult => 'AI結果',
+};
+
+/// One-tap structuring requests (§10).
+const aiPresets = <(String, String)>[
+  (
+    'システム構成図',
+    '内容をシステム構成図として整理してください。各要素の意味を推定し、同じ役割の要素は同じ図形・大きさにそろえ、'
+        'グリッドに整列し、関係する要素を矢印で接続して、文字は図形の中に配置してください。',
+  ),
+  ('フローチャート', '内容をフローチャートとして整理してください。開始・処理・判断を適切な図形にし、流れの順に整列して矢印で接続してください。'),
+  ('マインドマップ', '内容をマインドマップとして整理してください。中心のテーマから関連する項目を放射状に配置し、線で接続してください。'),
+  ('整列', '要素の意味は変えずに、大きさ・間隔をそろえて整列し、接続線を整えてください。'),
+  ('意味を説明', '各要素が何を表しているかを推定して説明してください。ボードは変更しないでください。'),
+];
 
 enum _Provider {
   gemini(
@@ -114,9 +153,8 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
   final _settings = <_Provider, ({String key, String model})>{};
   final _apiKey = TextEditingController();
   final _model = TextEditingController(text: _Provider.gemini.defaultModel);
-  final _prompt = TextEditingController();
+  final _refine = TextEditingController();
   AICancellation? _cancellation;
-  AIProposal? _proposal;
   bool _loading = true;
   bool _busy = false;
   bool _showKey = false;
@@ -134,7 +172,7 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
     _cancellation?.cancel();
     _apiKey.dispose();
     _model.dispose();
-    _prompt.dispose();
+    _refine.dispose();
     super.dispose();
   }
 
@@ -198,9 +236,9 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
       _model.text = next.model;
       _verified = false;
       _showKey = false;
-      _proposal = null;
       _error = null;
     });
+    widget.session.reject();
   }
 
   Future<void> _connect() async {
@@ -229,13 +267,16 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
     ),
   };
 
-  Future<void> _run(Future<void> Function() action) async {
+  /// Runs [action] showing progress; returns whether it succeeded.
+  Future<bool> _run(Future<void> Function() action) async {
     setState(() {
       _busy = true;
       _error = null;
     });
+    var ok = false;
     try {
       await action();
+      ok = true;
     } on AIServiceException catch (error) {
       if (mounted) setState(() => _error = error.message);
     } on FileSystemException catch (error) {
@@ -250,6 +291,7 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
       _cancellation = null;
       if (mounted) setState(() => _busy = false);
     }
+    return ok;
   }
 
   Future<bool> _confirmSend(AIRequest request) async {
@@ -273,6 +315,10 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
           return label.length > 180 ? '${label.substring(0, 180)}…' : label;
         })
         .join('\n');
+    final viewport = request.viewport;
+    final context_ = viewport == null
+        ? const <BoardObject>[]
+        : aiContextObjects(page, viewport, request.selectedIds);
     return await showDialog<bool>(
           context: context,
           builder: (context) => AlertDialog(
@@ -285,12 +331,18 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
                   Text(
                     '依頼文、ボード名・ページ名、選択した${selected.length}個のオブジェクト情報を'
                     '${_provider.apiName}へ送信します。図形の位置・色・文字と、選択した手書き線の座標も送ります。'
-                    '選択していないページや画像・音声のデータは送りません。',
+                    '${context_.isEmpty ? '' : '画面に表示中の図形・テキスト・接続線${context_.length}個の概要（種類・位置・大きさ・文字）も参考情報として送ります。'}'
+                    '${request.previous == null ? '' : '作り直しのため、前回の操作案の内容も送ります。'}'
+                    '選択していないページや手書き線、画像・音声のデータは送りません。',
                   ),
                   const SizedBox(height: 12),
                   Text('依頼: ${request.prompt}'),
                   const SizedBox(height: 8),
-                  Text('選択内容:\n$content'),
+                  Text(
+                    selected.isEmpty
+                        ? '選択内容: なし（表示中の範囲へのAIコマンド）'
+                        : '選択内容:\n$content',
+                  ),
                   if (_health.latest(_provider.id, _model.text.trim())
                       case final record? when record.isWarning) ...[
                     const SizedBox(height: 12),
@@ -327,9 +379,11 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
         false;
   }
 
-  Future<void> _requestProposal() async {
+  Future<void> _requestProposal({bool refine = false}) async {
+    final session = widget.session;
     final selection = Set<String>.of(widget.controller.selection);
-    if (selection.isEmpty) {
+    final viewport = widget.viewport?.call();
+    if (selection.isEmpty && viewport == null) {
       setState(() => _error = 'AIに依頼するオブジェクトを選択してください。');
       return;
     }
@@ -340,11 +394,18 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
       setState(() => _error = '画像・音声はまだAIに送信できません。選択から外してください。');
       return;
     }
+    final previous = refine ? session.proposal : null;
+    final instruction = refine ? _refine.text.trim() : session.prompt.text;
+    if (refine && (previous == null || instruction.isEmpty)) return;
     final request = AIRequest(
       document: widget.controller.document,
       pageId: widget.controller.page.id,
-      prompt: _prompt.text,
+      prompt: refine
+          ? '${session.prompt.text.trim()}\n追加の指示: $instruction'
+          : instruction,
       selectedIds: selection,
+      viewport: viewport,
+      previous: previous,
     );
     final confirmed = await _confirmSend(request);
     if (!confirmed || !mounted) return;
@@ -354,43 +415,50 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
       setState(() => _error = '選択内容が変わりました。もう一度依頼してください。');
       return;
     }
-    await _run(() async {
-      await _save();
-      final cancellation = AICancellation();
-      _cancellation = cancellation;
-      final providerId = _provider.id;
-      final model = _model.text.trim();
-      final service = _service();
+    if (!await _run(_save) || !mounted) return;
+    final providerId = _provider.id;
+    final model = _model.text.trim();
+    final service = _service();
+    await session.propose((cancellation) async {
       final stopwatch = Stopwatch()..start();
-      final AIProposal proposal;
       try {
-        proposal = await service.propose(request, cancellation);
+        final proposal = await service.propose(request, cancellation);
         _health.recordSuccess(providerId, model, stopwatch.elapsed);
+        return proposal;
       } on AIServiceException catch (error) {
         _health.recordFailure(providerId, model, error);
         rethrow;
       } finally {
         service.close();
       }
-      if (proposal.operations.isNotEmpty) proposal.preview(widget.controller);
-      if (mounted) setState(() => _proposal = proposal);
     });
+    if (refine && mounted && session.error == null) _refine.clear();
   }
 
-  void _applyProposal() {
-    final proposal = _proposal;
-    if (proposal == null) return;
-    try {
-      proposal.apply(widget.controller);
-      setState(() {
-        _proposal = null;
-        _error = null;
-      });
-    } on FormatException catch (error) {
-      setState(() => _error = 'AI操作案を適用できません: ${error.message}');
-    } on StateError catch (error) {
-      setState(() => _error = error.message);
-    }
+  Future<void> _voiceCommand() async {
+    final record = widget.onVoiceCommand;
+    if (record == null) return;
+    final text = await record();
+    if (text == null) return;
+    widget.session.prompt.text = text;
+    if (mounted) await _requestProposal();
+  }
+
+  Future<void> _preset(String prompt) async {
+    widget.session.prompt.text = prompt;
+    await _requestProposal();
+  }
+
+  String _describe(AIOperation operation) {
+    final label = operation.label;
+    final object = operation.object;
+    final what = object.text.isNotEmpty ? object.text : objectKindLabel(object);
+    final body = label ?? what;
+    return switch (operation.kind) {
+      AIOperationKind.create => '+ $body',
+      AIOperationKind.update => '✎ $body',
+      AIOperationKind.delete => '− $body',
+    };
   }
 
   Widget _healthReport() {
@@ -446,18 +514,159 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
     );
   }
 
+  List<Widget> _proposalView(AIProposal proposal, bool stale, bool noChange) {
+    final session = widget.session;
+    final busy = _busy || session.busy;
+    final applyError = session.applyError;
+    final operations = proposal.operations;
+    const shown = 50;
+    return [
+      const Divider(height: 28),
+      Text(
+        noChange
+            ? 'AIは変更を提案しませんでした'
+            : stale
+            ? 'ボードが変更されたため、この案は適用できません'
+            : 'AIが実行する操作',
+        style: TextStyle(
+          fontWeight: FontWeight.w600,
+          color: stale && !noChange ? Colors.red : null,
+        ),
+      ),
+      const SizedBox(height: 6),
+      Text(proposal.explanation),
+      if (proposal.understanding.isNotEmpty) ...[
+        const SizedBox(height: 8),
+        const Text('AIの理解', style: TextStyle(fontWeight: FontWeight.w600)),
+        for (final item in proposal.understanding.take(20))
+          Text(
+            '• ${_objectName(item.id)}: ${item.meaning}',
+            style: const TextStyle(fontSize: 12),
+          ),
+      ],
+      const SizedBox(height: 8),
+      for (var i = 0; i < operations.length && i < shown; i++)
+        CheckboxListTile(
+          key: ValueKey('ai-op-$i'),
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          value: !session.excluded.contains(i),
+          onChanged: stale || busy ? null : (_) => session.toggle(i),
+          title: Text(
+            _describe(operations[i]),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: operations[i].kind == AIOperationKind.delete
+                  ? Colors.red.shade700
+                  : null,
+            ),
+          ),
+        ),
+      if (operations.length > shown)
+        Text(
+          '他 ${operations.length - shown} 件（まとめて適用されます）',
+          style: const TextStyle(fontSize: 12, color: Color(0xff737d93)),
+        ),
+      if (proposal.replaceableIds.isNotEmpty)
+        CheckboxListTile(
+          key: const ValueKey('ai-replace-sources'),
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          value: proposal.replaceSources,
+          onChanged: stale || busy
+              ? null
+              : (value) => session.setReplaceSources(value ?? false),
+          title: Text('元の手書き線${proposal.replaceableIds.length}本を置き換える'),
+          subtitle: const Text('元の線は非表示の原本として残り、「手書きに戻す」で復元できます。'),
+        ),
+      if (!noChange && !stale && applyError != null)
+        Text(
+          applyError,
+          style: const TextStyle(color: Colors.deepOrange, fontSize: 12),
+        ),
+      const SizedBox(height: 4),
+      Wrap(
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          if (!noChange) ...[
+            OutlinedButton.icon(
+              key: const ValueKey('ai-preview'),
+              onPressed: stale || busy || applyError != null
+                  ? null
+                  : () => session.showPreview(!session.previewing),
+              icon: Icon(
+                session.previewing
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+              ),
+              label: Text(session.previewing ? 'プレビューを閉じる' : 'キャンバスでプレビュー'),
+            ),
+            FilledButton.icon(
+              key: const ValueKey('ai-apply'),
+              onPressed: stale || busy || applyError != null
+                  ? null
+                  : session.apply,
+              icon: const Icon(Icons.check),
+              label: const Text('適用'),
+            ),
+          ],
+          TextButton(
+            key: const ValueKey('ai-reject'),
+            onPressed: busy ? null : session.reject,
+            child: Text(noChange ? '閉じる' : '拒否'),
+          ),
+        ],
+      ),
+      if (!stale) ...[
+        const SizedBox(height: 8),
+        TextField(
+          key: const ValueKey('ai-refine'),
+          controller: _refine,
+          enabled: !busy,
+          maxLength: 1000,
+          decoration: InputDecoration(
+            labelText: '追加の指示で作り直す',
+            hintText: '例: サーバーは右側に縦に並べて',
+            isDense: true,
+            border: const OutlineInputBorder(),
+            suffixIcon: IconButton(
+              tooltip: '作り直す',
+              onPressed: busy || _apiKey.text.trim().isEmpty
+                  ? null
+                  : () => _requestProposal(refine: true),
+              icon: const Icon(Icons.refresh),
+            ),
+          ),
+        ),
+      ],
+    ];
+  }
+
+  String _objectName(String id) {
+    final object = widget.controller.index[id];
+    if (object == null) return id;
+    final text = object.text.trim();
+    return text.isEmpty
+        ? objectKindLabel(object)
+        : clipAIText(text.replaceAll('\n', ' '), 30);
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.controller,
+    listenable: Listenable.merge([widget.controller, widget.session]),
     builder: (context, _) {
+      final session = widget.session;
       final selectedCount = widget.controller.selection.length;
-      final proposal = _proposal;
-      final stale =
-          proposal != null &&
-          (proposal.documentId != widget.controller.document.id ||
-              proposal.pageId != widget.controller.page.id ||
-              proposal.baseRevision != widget.controller.document.revision);
+      final proposal = session.proposal;
+      final stale = session.stale;
       final noChange = proposal != null && proposal.operations.isEmpty;
+      final busy = _busy || session.busy;
+      final canAsk = !_loading && !busy && _apiKey.text.trim().isNotEmpty;
+      final commandMode = selectedCount == 0 && widget.viewport != null;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -556,29 +765,77 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
             ],
           ),
           const Divider(height: 28),
-          Text('依頼対象: 選択中 $selectedCount 個'),
+          Text(
+            commandMode ? '依頼対象: 表示中の範囲（AIコマンド）' : '依頼対象: 選択中 $selectedCount 個',
+          ),
           const SizedBox(height: 8),
           TextField(
-            controller: _prompt,
+            key: const ValueKey('ai-prompt'),
+            controller: session.prompt,
             minLines: 2,
             maxLines: 4,
             maxLength: 4000,
-            enabled: !_loading && !_busy,
-            decoration: const InputDecoration(
-              labelText: '選択した図形・文字への依頼',
-              hintText: '例: 選択した手書き線からフローチャートを作成',
-              border: OutlineInputBorder(),
+            enabled: !_loading && !busy,
+            decoration: InputDecoration(
+              labelText: commandMode ? 'AIへの指示（表示中の範囲）' : '選択した図形・文字への依頼',
+              hintText: commandMode
+                  ? '例: カメラを追加してサーバーに接続'
+                  : '例: 選択した手書き線からフローチャートを作成',
+              border: const OutlineInputBorder(),
+              suffixIcon: widget.onVoiceCommand == null
+                  ? null
+                  : session.listening
+                  ? IconButton(
+                      key: const ValueKey('ai-voice-stop'),
+                      tooltip: '録音を終了',
+                      onPressed: widget.onStopVoiceCommand,
+                      icon: const Icon(Icons.stop_circle, color: Colors.red),
+                    )
+                  : IconButton(
+                      key: const ValueKey('ai-voice'),
+                      tooltip: '音声で指示',
+                      onPressed: canAsk ? _voiceCommand : null,
+                      icon: const Icon(Icons.mic_none),
+                    ),
             ),
+          ),
+          if (session.listening)
+            const Text(
+              '音声コマンドを録音中… 話し終えたら停止ボタンを押してください。',
+              style: TextStyle(fontSize: 12, color: Colors.red),
+            ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final (label, prompt) in aiPresets)
+                ActionChip(
+                  label: Text(label),
+                  onPressed: canAsk ? () => _preset(prompt) : null,
+                ),
+            ],
           ),
           const SizedBox(height: 8),
           FilledButton.icon(
-            onPressed: _loading || _busy || _apiKey.text.trim().isEmpty
-                ? null
-                : _requestProposal,
+            key: const ValueKey('ai-request'),
+            onPressed: canAsk ? _requestProposal : null,
             icon: const Icon(Icons.auto_awesome),
             label: const Text('確認してAIに依頼'),
           ),
-          if (_busy) ...[
+          if (session.busy) ...[
+            const SizedBox(height: 8),
+            const LinearProgressIndicator(),
+            const Text(
+              'AIが処理中です。キャンバスはそのまま操作できます。',
+              style: TextStyle(fontSize: 12, color: Color(0xff737d93)),
+            ),
+            TextButton.icon(
+              onPressed: session.cancel,
+              icon: const Icon(Icons.cancel_outlined),
+              label: const Text('キャンセル'),
+            ),
+          ] else if (_busy) ...[
             const SizedBox(height: 8),
             const LinearProgressIndicator(),
             TextButton.icon(
@@ -587,82 +844,12 @@ class _AIAssistantPanelState extends State<AIAssistantPanel> {
               label: const Text('キャンセル'),
             ),
           ],
-          if (proposal != null) ...[
-            const Divider(height: 28),
-            Text(
-              noChange
-                  ? 'AIは変更を提案しませんでした'
-                  : stale
-                  ? 'ボードが変更されたため、この案は適用できません'
-                  : 'AIの操作案',
-              style: TextStyle(
-                fontWeight: FontWeight.w600,
-                color: stale && !noChange ? Colors.red : null,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(proposal.explanation),
+          if (proposal != null) ..._proposalView(proposal, stale, noChange),
+          if (session.error case final error?) ...[
             const SizedBox(height: 8),
-            for (final operation in proposal.operations.take(8))
-              ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: Icon(
-                  operation.kind == AIOperationKind.create
-                      ? Icons.add_circle_outline
-                      : Icons.edit_outlined,
-                ),
-                title: Text(
-                  '${operation.kind == AIOperationKind.create ? '作成' : '更新'}'
-                  ' • ${operation.object.kind.name}',
-                ),
-                subtitle: Text(
-                  operation.object.text.isEmpty
-                      ? '位置: ${operation.object.bounds.left.toStringAsFixed(0)}, '
-                            '${operation.object.bounds.top.toStringAsFixed(0)}'
-                      : operation.object.text,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            if (proposal.operations.length > 8)
-              Text(
-                '他 ${proposal.operations.length - 8} 件',
-                style: const TextStyle(fontSize: 12, color: Color(0xff737d93)),
-              ),
-            if (proposal.replaceableIds.isNotEmpty)
-              CheckboxListTile(
-                key: const ValueKey('ai-replace-sources'),
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                value: proposal.replaceSources,
-                onChanged: stale || _busy
-                    ? null
-                    : (value) => setState(
-                        () => _proposal = proposal.withReplaceSources(
-                          value ?? false,
-                        ),
-                      ),
-                title: Text('元の手書き線${proposal.replaceableIds.length}本を置き換える'),
-                subtitle: const Text('元の線は非表示の原本として残り、「手書きに戻す」で復元できます。'),
-              ),
-            Wrap(
-              spacing: 8,
-              children: [
-                if (!noChange)
-                  FilledButton.icon(
-                    onPressed: stale || _busy ? null : _applyProposal,
-                    icon: const Icon(Icons.check),
-                    label: const Text('この案を適用'),
-                  ),
-                TextButton(
-                  onPressed: _busy
-                      ? null
-                      : () => setState(() => _proposal = null),
-                  child: Text(noChange ? '閉じる' : '破棄'),
-                ),
-              ],
+            SelectableText(
+              error,
+              style: const TextStyle(color: Colors.red, fontSize: 12),
             ),
           ],
           if (_error case final error?) ...[

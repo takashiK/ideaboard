@@ -322,6 +322,92 @@ void main() {
     now = now.add(AIHealthMonitor.window + const Duration(minutes: 1));
     expect(monitor.latest('gemini', 'gemini-3.8-flash'), isNull);
   });
+  test('command mode sends visible context read-only and parses delete and '
+      'understanding', () async {
+    BoardObject text(String id, double x) => BoardObject(
+      id: id,
+      kind: ObjectKind.text,
+      bounds: Rect.fromLTWH(x, 0, 40, 20),
+      text: 'text $id',
+    );
+    final document = BoardDocument(
+      id: 'doc-1',
+      name: 'Board',
+      pages: [
+        BoardPage(
+          id: 'page-1',
+          name: 'Page',
+          objects: [text('a', 0), text('ctx', 100), text('far', 5000)],
+        ),
+      ],
+      updatedAt: DateTime.utc(2026),
+    );
+    var reply = <String, Object?>{};
+    final bodies = <String>[];
+    final client = MockClient((request) async {
+      bodies.add(
+        jsonDecode(request.body)['contents'][0]['parts'][0]['text'] as String,
+      );
+      return http.Response(
+        jsonEncode({
+          'candidates': [
+            {
+              'content': {
+                'parts': [
+                  {'text': jsonEncode(reply)},
+                ],
+              },
+            },
+          ],
+        }),
+        200,
+      );
+    });
+    addTearDown(client.close);
+    final service = GeminiAIService(apiKey: 'test-key', client: client);
+    Future<AIProposal> ask(Set<String> selected) => service.propose(
+      AIRequest(
+        document: document,
+        pageId: 'page-1',
+        prompt: 'Tidy up',
+        selectedIds: selected,
+        viewport: const Rect.fromLTWH(-10, -10, 400, 300),
+      ),
+      AICancellation(),
+    );
+
+    reply = {
+      'explanation': 'remove a',
+      'understanding': [
+        {'id': 'a', 'meaning': 'title'},
+        {'id': 'ctx', 'meaning': 'note'},
+        {'id': 'far', 'meaning': 'unknown'},
+      ],
+      'operations': [
+        {'operation': 'delete', 'id': 'a', 'label': 'drop the title'},
+      ],
+    };
+    final proposal = await ask({'a'});
+    final sent = jsonDecode(bodies.last) as Map<String, dynamic>;
+    expect(sent['placementArea'], {'x': -10, 'y': -10, 'w': 400, 'h': 300});
+    expect([for (final o in sent['contextObjects']) o['id']], ['ctx']);
+    expect(bodies.last, isNot(contains('text far')));
+    expect(proposal.operations.single.kind, AIOperationKind.delete);
+    expect(proposal.operations.single.object.id, 'a');
+    expect(proposal.operations.single.label, 'drop the title');
+    expect([for (final u in proposal.understanding) u.id], ['a', 'ctx']);
+
+    // Context objects can be read but never deleted.
+    reply = {
+      'explanation': 'remove ctx',
+      'operations': [
+        {'operation': 'delete', 'id': 'ctx'},
+      ],
+    };
+    await expectLater(ask({}), throwsA(isA<AIServiceException>()));
+    expect(jsonDecode(bodies.last)['selectedObjects'], isEmpty);
+  });
+
   test('transcribe sends inline audio and returns the transcript', () async {
     late Map<String, dynamic> body;
     final service = GeminiAIService(

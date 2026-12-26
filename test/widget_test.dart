@@ -933,6 +933,71 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('Voice AI command is reviewed before anything is sent to AI', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final recorder = _FakeRecorder();
+    final transcriber = _FakeTranscriber();
+    final secrets = MemorySecretStore()
+      ..values['ai.gemini.apiKey'] = 'test-key';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CanvasPage(
+          document: BoardDocument.empty(),
+          onChanged: (_) {},
+          onBack: () async {},
+          onSave: () async => true,
+          onError: (e) => fail('$e'),
+          saveLabel: '保存済み',
+          saveFailed: false,
+          secrets: secrets,
+          voiceRecorder: recorder,
+          transcriber: () async => transcriber,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const ValueKey('ai-voice')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('ai-voice')));
+    await tester.pump();
+    expect(recorder.started, isTrue);
+    expect(find.byKey(const ValueKey('ai-banner-voice-stop')), findsOneWidget);
+    // A memo can't start while the command is being recorded.
+    await tester.tap(find.byKey(const ValueKey('tool-record')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('recording-time')), findsNothing);
+    await tester.ensureVisible(find.byKey(const ValueKey('ai-voice-stop')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('ai-voice-stop')));
+    await tester.pumpAndSettle();
+    expect(find.text('音声コマンド（認識内容の確認）'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('transcription-send')));
+    await tester.pumpAndSettle();
+    expect(find.text('この内容でAIに依頼'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('transcription-apply')));
+    await tester.pumpAndSettle();
+    expect(transcriber.closed, isTrue);
+    // The recognised command goes through the usual send confirmation.
+    expect(find.text('依頼: memo text'), findsOneWidget);
+    expect(find.textContaining('表示中の範囲へのAIコマンド'), findsOneWidget);
+    await tester.tap(find.text('キャンセル'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('ai-prompt')))
+          .controller!
+          .text,
+      'memo text',
+    );
+    expect(find.byKey(const ValueKey('ai-banner-voice-stop')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Back waits for a recording save already in progress', (
     tester,
   ) async {

@@ -16,6 +16,9 @@ import 'remote_ai_service.dart';
 /// Voice memos are AAC in an MP4 (.m4a) container on every platform.
 const voiceMemoMimeType = 'audio/mp4';
 const maxVoiceMemoLength = Duration(minutes: 10);
+
+/// Upper limit for a spoken AI command (§7.2).
+const maxVoiceCommandLength = Duration(seconds: 60);
 const voiceMemoSize = Size(220, 56);
 
 String formatMemoDuration(Duration d) =>
@@ -196,6 +199,8 @@ Future<String?> showTranscriptionDialog(
   required AudioTranscriber transcriber,
   required String memoLabel,
   required Uint8List audio,
+  String title = '文字起こし',
+  String applyLabel = 'ボードに追加',
 }) => showDialog<String>(
   context: context,
   barrierDismissible: false,
@@ -203,6 +208,8 @@ Future<String?> showTranscriptionDialog(
     transcriber: transcriber,
     memoLabel: memoLabel,
     audio: audio,
+    title: title,
+    applyLabel: applyLabel,
   ),
 );
 
@@ -213,10 +220,14 @@ class _TranscriptionDialog extends StatefulWidget {
     required this.transcriber,
     required this.memoLabel,
     required this.audio,
+    required this.title,
+    required this.applyLabel,
   });
   final AudioTranscriber transcriber;
   final String memoLabel;
   final Uint8List audio;
+  final String title;
+  final String applyLabel;
 
   @override
   State<_TranscriptionDialog> createState() => _TranscriptionDialogState();
@@ -287,7 +298,7 @@ class _TranscriptionDialogState extends State<_TranscriptionDialog> {
   Widget build(BuildContext context) {
     final kb = (widget.audio.length / 1024).ceil();
     return AlertDialog(
-      title: const Text('文字起こし'),
+      title: Text(widget.title),
       content: SizedBox(
         width: 420,
         child: switch (_step) {
@@ -356,7 +367,7 @@ class _TranscriptionDialogState extends State<_TranscriptionDialog> {
               if (text.isEmpty) return;
               Navigator.pop(context, text);
             },
-            child: const Text('ボードに追加'),
+            child: Text(widget.applyLabel),
           ),
         ],
       },
