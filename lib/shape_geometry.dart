@@ -82,10 +82,16 @@ const flowchartPresets = [
   ShapePreset('database', '磁気ディスク', ShapeKind.cylinder),
 ];
 
+const architecturePresets = [
+  ShapePreset('person', '人物', ShapeKind.person),
+  ShapePreset('queue', 'キュー', ShapeKind.queue),
+];
+
 const shapePresetGroups = {
   '線': linePresets,
   '基本図形': basicPresets,
   'フローチャート': flowchartPresets,
+  '構成図': architecturePresets,
 };
 
 ShapePreset presetById(String id) => shapePresetGroups.values
@@ -164,6 +170,15 @@ List<Offset> linePolyline(BoardObject object) {
         for (var i = 0; i <= 32; i++) _quadratic(start, control, end, i / 32),
       ];
     case ShapeKind.elbow:
+      // The route of a flow line is stored; a branch is an S-shaped curve.
+      if (object.role == DiagramRole.flow) return c;
+      if (object.role == DiagramRole.branch) {
+        final x = (start.dx + end.dx) / 2;
+        return [
+          for (var i = 0; i <= 24; i++)
+            _cubic(start, Offset(x, start.dy), Offset(x, end.dy), end, i / 24),
+        ];
+      }
       return elbowRoute(start, end);
     default:
       return [start, end];
@@ -172,6 +187,108 @@ List<Offset> linePolyline(BoardObject object) {
 
 Offset _quadratic(Offset a, Offset c, Offset b, double t) =>
     a * ((1 - t) * (1 - t)) + c * (2 * (1 - t) * t) + b * (t * t);
+
+Offset _cubic(Offset a, Offset c, Offset d, Offset b, double t) {
+  final u = 1 - t;
+  return a * (u * u * u) +
+      c * (3 * u * u * t) +
+      d * (3 * u * t * t) +
+      b * (t * t * t);
+}
+
+/// Where the label of [line] (of size [text]) is drawn: above a message,
+/// beside a self-message or a link, on the first segment of a bent flow line
+/// and otherwise on the middle of the line.
+Rect lineLabelRect(BoardObject line, List<Offset> polyline, Size text) {
+  if (line.role == DiagramRole.message) {
+    final b = pointsBounds(polyline);
+    final self = line.startId != null && line.startId == line.endId;
+    final origin = self
+        ? Offset(b.right + 4, b.center.dy - text.height / 2)
+        : Offset(b.center.dx - text.width / 2, b.top - text.height - 3);
+    return origin & text;
+  }
+  final chord = polyline.last - polyline.first;
+  if (line.role == DiagramRole.link && chord.distance > 0) {
+    // Above or to the right of a straight link, outside of a bowed one, and
+    // just far enough away for any slope.
+    final middle = (polyline.first + polyline.last) / 2;
+    final bowed = line.shape == ShapeKind.curve;
+    final at = bowed ? polyline[polyline.length ~/ 2] : middle;
+    var normal = Offset(chord.dy, -chord.dx) / chord.distance;
+    if (bowed
+        ? (at - middle).dx * normal.dx + (at - middle).dy * normal.dy < 0
+        : normal.dy > 0 || (normal.dy == 0 && normal.dx < 0)) {
+      normal = -normal;
+    }
+    final away =
+        normal.dx.abs() * text.width / 2 +
+        normal.dy.abs() * text.height / 2 +
+        6;
+    return Rect.fromCenter(
+      center: at + normal * away,
+      width: text.width,
+      height: text.height,
+    );
+  }
+  final Offset anchor;
+  if (line.role == DiagramRole.flow && polyline.length > 2) {
+    anchor = (polyline[0] + polyline[1]) / 2;
+  } else {
+    final mid = polyline[polyline.length ~/ 2];
+    final previous = polyline[math.max(0, polyline.length ~/ 2 - 1)];
+    anchor = polyline.length.isEven ? (mid + previous) / 2 : mid;
+  }
+  return Rect.fromCenter(
+    center: anchor,
+    width: text.width,
+    height: text.height,
+  );
+}
+
+/// Orthogonal route of a flowchart line from [start] to [end]: straight down,
+/// sideways out of a decision, or around both shapes when going back up
+/// (on the right when [laneRight]). [gap] keeps the arrow tip off the outline.
+List<Offset> flowRoute(
+  Rect start,
+  Rect end, {
+  bool decision = false,
+  bool laneRight = false,
+  double gap = 0,
+}) {
+  final s = start.center, e = end.center;
+  final toRight = e.dx >= s.dx;
+  Offset side(Rect r, bool right, [double out = 0]) =>
+      right ? r.centerRight + Offset(out, 0) : r.centerLeft - Offset(out, 0);
+  if (end.top >= start.bottom + 8) {
+    final tip = end.topCenter - Offset(0, gap);
+    if (decision && (e.dx > start.right || e.dx < start.left)) {
+      return [side(start, toRight), Offset(e.dx, s.dy), tip];
+    }
+    if ((e.dx - s.dx).abs() < 1) return [start.bottomCenter, tip];
+    final y = (start.bottom + end.top) / 2;
+    return [start.bottomCenter, Offset(s.dx, y), Offset(e.dx, y), tip];
+  }
+  if (end.left >= start.right || end.right <= start.left) {
+    final tip = side(end, !toRight, gap);
+    if (end.bottom <= start.top) {
+      return [start.topCenter, Offset(s.dx, e.dy), tip];
+    }
+    final from = side(start, toRight);
+    if ((e.dy - s.dy).abs() < 1) return [from, tip];
+    final x = (from.dx + tip.dx) / 2;
+    return [from, Offset(x, from.dy), Offset(x, tip.dy), tip];
+  }
+  final lane = laneRight
+      ? math.max(start.right, end.right) + 32
+      : math.min(start.left, end.left) - 32;
+  return [
+    side(start, laneRight),
+    Offset(lane, s.dy),
+    Offset(lane, e.dy),
+    side(end, laneRight, gap),
+  ];
+}
 
 List<Offset> elbowRoute(Offset start, Offset end) {
   final delta = end - start;
@@ -410,6 +527,33 @@ Path? shapePath(ShapeKind shape, Rect b) {
         Offset(r, btm),
         Offset(l, btm),
       ]);
+    case ShapeKind.person:
+      final head = _personHead(b);
+      final shoulders = head.top + head.height * 0.8;
+      return Path.combine(
+        PathOperation.union,
+        Path()..addRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTRB(l, shoulders, r, btm),
+            Radius.circular(math.min(w, btm - shoulders) * 0.3),
+          ),
+        ),
+        Path()..addOval(head),
+      );
+    case ShapeKind.queue:
+      final rx = _queueCap(b);
+      return Path()
+        ..moveTo(l + rx, t)
+        ..lineTo(r - rx, t)
+        ..arcTo(
+          Rect.fromLTWH(r - 2 * rx, t, 2 * rx, h),
+          -math.pi / 2,
+          math.pi,
+          false,
+        )
+        ..lineTo(l + rx, btm)
+        ..arcTo(Rect.fromLTWH(l, t, 2 * rx, h), math.pi / 2, math.pi, false)
+        ..close();
     case ShapeKind.line:
     case ShapeKind.arrow:
     case ShapeKind.curve:
@@ -417,6 +561,13 @@ Path? shapePath(ShapeKind shape, Rect b) {
       return null;
   }
 }
+
+Rect _personHead(Rect b) {
+  final size = math.min(b.height * 0.42, b.width * 0.5);
+  return Rect.fromLTWH(b.center.dx - size / 2, b.top, size, size);
+}
+
+double _queueCap(Rect b) => math.min(b.height * 0.2, b.width * 0.25);
 
 /// Extra inner lines drawn on top of the outline (no fill).
 Path? shapeDetailPath(ShapeKind shape, Rect b) {
@@ -427,6 +578,13 @@ Path? shapeDetailPath(ShapeKind shape, Rect b) {
         Rect.fromLTWH(b.left, b.top, b.width, 2 * ry),
         math.pi,
         -math.pi,
+      );
+    case ShapeKind.queue:
+      final rx = _queueCap(b);
+      return Path()..addArc(
+        Rect.fromLTWH(b.right - 2 * rx, b.top, 2 * rx, b.height),
+        math.pi / 2,
+        math.pi,
       );
     case ShapeKind.predefinedProcess:
       final inset = math.min(b.width * 0.1, 16.0);
@@ -495,6 +653,21 @@ Rect labelRect(BoardObject object) {
       ).deflate(4);
     case ShapeKind.diamond:
       return b.deflate(math.min(b.width, b.height) * 0.22);
+    case ShapeKind.person:
+      return Rect.fromLTRB(
+        b.left + 8,
+        _personHead(b).bottom,
+        b.right - 8,
+        b.bottom,
+      );
+    case ShapeKind.queue:
+      final rx = _queueCap(b);
+      return Rect.fromLTRB(
+        b.left + rx,
+        b.top + 4,
+        b.right - 2 * rx,
+        b.bottom - 4,
+      );
     default:
       return b.deflate(8);
   }
@@ -656,6 +829,21 @@ double segmentDistance(Offset a, Offset b, Offset c, Offset d) {
   ].reduce(math.min);
 }
 
+/// Frames enclose other elements, which stay reachable inside them.
+bool isDiagramFrame(BoardObject object) =>
+    object.role == DiagramRole.fragment || object.role == DiagramRole.boundary;
+
+/// Approximate title area in the top left corner of a frame.
+Rect fragmentTitleRect(BoardObject fragment) => Rect.fromLTWH(
+  fragment.bounds.left,
+  fragment.bounds.top,
+  math.min(
+    fragment.bounds.width,
+    fragment.fontSize * (fragment.text.length + 1),
+  ),
+  fragment.fontSize * 1.6,
+);
+
 bool hitTestObject(BoardObject object, Offset point, double tolerance) {
   final reach = tolerance + object.width;
   if (!object.bounds
@@ -697,6 +885,13 @@ bool hitTestObject(BoardObject object, Offset point, double tolerance) {
       }
     }
     return false;
+  }
+  // A frame is hit on its border and title only, so its contents stay
+  // reachable.
+  if (isDiagramFrame(object)) {
+    return b.inflate(edge).contains(point) &&
+        (!b.deflate(edge).contains(point) ||
+            fragmentTitleRect(object).contains(point));
   }
   if (object.kind == ObjectKind.shape) {
     final path = objectShapePath(object, b.inflate(reach / 2));
@@ -774,7 +969,9 @@ bool objectTouchesRect(BoardObject object, Rect rect) {
     final path = objectShapePath(object);
     if (path == null) return true;
     // A marquee inside the shape selects it, like a click does.
-    if (path.contains(rect.center)) return true;
+    if (!isDiagramFrame(object) && path.contains(rect.center)) {
+      return true;
+    }
     for (final metric in path.computeMetrics()) {
       final step = math.max(1.0, metric.length / 400);
       final outline = <Offset>[
@@ -839,6 +1036,81 @@ double _headGap(BoardObject line, BoardObject target, ArrowHead head) {
   return target.width / 2 + (head == ArrowHead.arrow ? line.width / 2 : 0);
 }
 
+/// Geometry of a line with a [DiagramRole], or null for ordinary lines.
+BoardObject? _resolveDiagramLine(
+  BoardObject line,
+  BoardObject? start,
+  BoardObject? end,
+) {
+  final points = lineControlPoints(line);
+  Rect boxOf(BoardObject? target, Offset free) =>
+      target?.bounds ?? Rect.fromCenter(center: free, width: 0, height: 0);
+  final s = boxOf(start, points.first), e = boxOf(end, points.last);
+  switch (line.role) {
+    case DiagramRole.lifeline:
+      if (start == null) return line;
+      return withLinePoints(line, [
+        s.bottomCenter,
+        Offset(s.center.dx, math.max(points.last.dy, s.bottom + 24)),
+      ]);
+    case DiagramRole.message:
+      final y = points.first.dy;
+      if (start != null && start.id == end?.id) {
+        final unit = line.fontSize / 18;
+        return withLinePoints(line.copyWith(shape: ShapeKind.curve), [
+          Offset(s.center.dx, y),
+          Offset(s.center.dx + 36 * unit, y + 13 * unit),
+          Offset(s.center.dx, y + 26 * unit),
+        ]);
+      }
+      return withLinePoints(line.copyWith(shape: ShapeKind.line), [
+        Offset(s.center.dx, y),
+        Offset(e.center.dx, y),
+      ]);
+    case DiagramRole.branch when line.shape == ShapeKind.elbow:
+      final right = e.center.dx >= s.center.dx;
+      return withLinePoints(line, [
+        right ? s.centerRight : s.centerLeft,
+        right ? e.centerLeft : e.centerRight,
+      ]);
+    case DiagramRole.flow when line.shape == ShapeKind.elbow:
+      return withLinePoints(
+        line,
+        flowRoute(
+          s,
+          e,
+          decision: start?.shape == ShapeKind.diamond,
+          laneRight: points.length > 2 && points[1].dx > s.center.dx,
+          gap: end == null ? 0 : _headGap(line, end, line.endHead),
+        ),
+      );
+    case DiagramRole.link
+        when line.shape == ShapeKind.curve && start != null && end != null:
+      // One of two opposite links: each bows to its own left, so the pair
+      // and its labels stay apart whichever way the ends are moved.
+      final chord = e.center - s.center;
+      if (chord.distance < 1) return null;
+      final bow =
+          Offset(chord.dy, -chord.dx) /
+          chord.distance *
+          math.min(line.fontSize * 1.1, chord.distance * 0.2);
+      final toward = (s.center + e.center) / 2 + bow * 2;
+      final from = attachPoint(
+        start,
+        toward,
+        gap: _headGap(line, start, line.startHead),
+      );
+      final to = attachPoint(
+        end,
+        toward,
+        gap: _headGap(line, end, line.endHead),
+      );
+      return withLinePoints(line, [from, (from + to) / 2 + bow, to]);
+    default:
+      return null;
+  }
+}
+
 /// Recomputes the glued ends of [line] against [lookup]. Ends whose target no
 /// longer exists are detached in place.
 BoardObject resolveConnector(
@@ -849,6 +1121,10 @@ BoardObject resolveConnector(
   final startTarget = line.startId == null ? null : lookup(line.startId!);
   final endTarget = line.endId == null ? null : lookup(line.endId!);
   var result = line.copyWith(startId: startTarget?.id, endId: endTarget?.id);
+  if (startTarget != null || endTarget != null) {
+    final derived = _resolveDiagramLine(result, startTarget, endTarget);
+    if (derived != null) return derived;
+  }
   final points = lineControlPoints(line);
   var start = points.first;
   var end = points.last;

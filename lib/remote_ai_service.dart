@@ -78,12 +78,13 @@ BoardObject fields: id, kind, layer, x, y, w, h (world units, w/h >= 0),
 color and textColor (ARGB integers such as 4280759117 = 0xFF27334D), fill
 (ARGB integer or null), width (line width 0 < width <= 100), text, shape,
 points, data (null), sources (source object IDs), children, fontSize, dash,
-startHead, endHead, startId, endId.
+startHead, endHead, startId, endId, role (diagram role of an existing
+object; keep it unchanged in updates and omit it for new objects).
 kind: stroke, text, shape, connector, group. shape: rectangle, ellipse,
 triangle, diamond, line, arrow, roundedRectangle, rightTriangle,
 parallelogram, trapezoid, pentagon, hexagon, octagon, star, plus, cloud,
 callout, cylinder, document, terminator, predefinedProcess, manualInput,
-curve, elbow. dash: solid, dashed, dotted, dashDot, longDash.
+curve, elbow, person, queue. dash: solid, dashed, dotted, dashDot, longDash.
 startHead/endHead: none, arrow, triangle, circle, diamond. A stroke is a
 freehand polyline: its points are [{"x":..,"y":..}] relative to the object's
 x/y (0..w, 0..h), and it needs at least 2 points. Use strokes with many

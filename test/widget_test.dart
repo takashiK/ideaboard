@@ -593,6 +593,75 @@ void main() {
     await tester.pump();
   });
 
+  for (final width in [390.0, 1280.0]) {
+    testWidgets('Diagram tool converts writing after a pause at width $width', (
+      tester,
+    ) async {
+      tester.view.physicalSize = Size(width, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      BoardDocument? latest;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CanvasPage(
+            document: BoardDocument.empty(),
+            onChanged: (doc) => latest = doc,
+            onBack: () async {},
+            onSave: () async => true,
+            onError: (e) => fail('$e'),
+            saveLabel: '保存済み',
+            saveFailed: false,
+            secrets: MemorySecretStore(),
+            recognizer: _FakeRecognizer(),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('tool-diagram')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('diagram-kind-flowchart')),
+      );
+      await tester.tap(find.byKey(const ValueKey('diagram-kind-flowchart')));
+      await tester.pumpAndSettle();
+      final origin = tester.getTopLeft(
+        find.byKey(const ValueKey('canvas-input')),
+      );
+      Future<TestGesture> stroke(double y) async {
+        final pen = await tester.startGesture(
+          origin + Offset(150, y),
+          kind: PointerDeviceKind.stylus,
+        );
+        await pen.moveBy(const Offset(40, 24));
+        return pen;
+      }
+
+      await (await stroke(200)).up();
+      // The pause does not run out while the pen is down.
+      await tester.pump(const Duration(milliseconds: 600));
+      final second = await stroke(204);
+      await tester.pump(const Duration(seconds: 2));
+      expect(latest, isNull);
+      await second.up();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      List<BoardObject> shapes() => [
+        for (final o in latest!.pages.single.objects)
+          if (o.kind == ObjectKind.shape) o,
+      ];
+      expect(shapes().single.text, 'アイデア');
+      await (await stroke(290)).up();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(shapes(), hasLength(3));
+      expect(shapes().where((o) => o.role == DiagramRole.flow), hasLength(1));
+      // One tap swaps in the other reading.
+      await tester.tap(find.byKey(const ValueKey('diagram-alternative-0')));
+      await tester.pumpAndSettle();
+      expect(shapes().where((o) => o.text == 'アイディア'), hasLength(1));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('Handwriting converts to text and can be restored', (
     tester,
   ) async {

@@ -8,10 +8,11 @@ import 'package:flutter/services.dart';
 
 import 'ai_preview.dart';
 import 'board_controller.dart';
+import 'diagram.dart';
 import 'document.dart';
 import 'shape_geometry.dart';
 
-enum BoardTool { select, pen, handwriting, eraser, text, shape, pan }
+enum BoardTool { select, pen, handwriting, diagram, eraser, text, shape, pan }
 
 /// Partial erasing splits strokes; object erasing removes whole objects.
 enum EraserMode { partial, object }
@@ -54,8 +55,20 @@ class CanvasViewport extends StatefulWidget {
     this.onSecondaryTap,
     this.enabled = true,
     this.aiPreview,
+    this.diagram,
+    this.onDiagramStroke,
+    this.onDiagramPen,
   });
   final bool enabled;
+
+  /// Pending ink and hints of the diagram tool.
+  final DiagramOverlay? diagram;
+
+  /// Receives strokes of the diagram tool, which are not put on the board.
+  final ValueChanged<BoardObject>? onDiagramStroke;
+
+  /// The diagram pen touched the canvas (true) or its stroke was cancelled.
+  final ValueChanged<bool>? onDiagramPen;
 
   /// An AI proposal shown in place of the page; editing is disabled.
   final AIPreviewOverlay? aiPreview;
@@ -156,6 +169,9 @@ class _CanvasViewportState extends State<CanvasViewport> {
   }
 
   void _cancel() {
+    if (_gestureTool == BoardTool.diagram && _ink.isNotEmpty) {
+      widget.onDiagramPen?.call(false);
+    }
     _pointer = null;
     _start = null;
     _end = null;
@@ -382,8 +398,13 @@ class _CanvasViewportState extends State<CanvasViewport> {
       case BoardTool.pen:
       case BoardTool.handwriting:
         _ink.add(_point(event));
+      case BoardTool.diagram:
+        _ink.add(_point(event));
+        widget.onDiagramPen?.call(true);
       case BoardTool.eraser:
-        if (inverted || widget.eraserMode == EraserMode.partial) {
+        // On a diagram the pen's eraser end removes whole elements.
+        if (widget.tool != BoardTool.diagram &&
+            (inverted || widget.eraserMode == EraserMode.partial)) {
           _referenced = {
             for (final o in board.page.objects) ...[
               ...o.sourceIds,
@@ -503,6 +524,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
     switch (_gestureTool) {
       case BoardTool.pen:
       case BoardTool.handwriting:
+      case BoardTool.diagram:
         _ink.add(_point(event));
       case BoardTool.eraser:
         if (_eraserLast != null) {
@@ -629,6 +651,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
         switch (_gestureTool) {
           case BoardTool.pen:
           case BoardTool.handwriting:
+          case BoardTool.diagram:
             final layer = board.activeLayerId;
             if (layer == null) throw StateError('表示中の編集可能なレイヤーがありません。');
             final points = [..._ink, _point(event)];
@@ -644,6 +667,11 @@ class _CanvasViewportState extends State<CanvasViewport> {
               points,
               newId(),
             );
+            if (_gestureTool == BoardTool.diagram) {
+              _ink.clear();
+              widget.onDiagramStroke?.call(stroke);
+              break;
+            }
             board.addObjects([stroke], select: false);
             if (_gestureTool == BoardTool.handwriting) {
               widget.onStroke?.call(stroke);
@@ -930,7 +958,8 @@ class _CanvasViewportState extends State<CanvasViewport> {
             );
       final drawing =
           _gestureTool == BoardTool.pen ||
-          _gestureTool == BoardTool.handwriting;
+          _gestureTool == BoardTool.handwriting ||
+          _gestureTool == BoardTool.diagram;
       return Focus(
         focusNode: _focus,
         onKeyEvent: _key,
@@ -982,6 +1011,7 @@ class _CanvasViewportState extends State<CanvasViewport> {
                     draft: _gestureTool == BoardTool.shape && !_panning
                         ? _draft
                         : null,
+                    diagram: widget.diagram,
                   ),
                 ),
               ),
@@ -1012,6 +1042,7 @@ class BoardPainter extends CustomPainter {
     this.draft,
     this.aiChanged = const {},
     this.aiRemoved = const [],
+    this.diagram,
   });
   final List<BoardObject> objects;
   final ViewTransform view;
@@ -1030,6 +1061,7 @@ class BoardPainter extends CustomPainter {
   final double eraserRadius;
   final Rect? marquee;
   final BoardObject? draft;
+  final DiagramOverlay? diagram;
 
   /// AI preview: objects the proposal creates or changes are outlined, and
   /// the ones it deletes are drawn faded with a red outline.
@@ -1073,6 +1105,7 @@ class BoardPainter extends CustomPainter {
         }
       }
     }
+    if (diagram != null) _paintDiagramHints(canvas, diagram!);
     if (ink.isNotEmpty) {
       paintInk(canvas, ink, Offset.zero, color, penWidth);
     }
@@ -1147,6 +1180,59 @@ class BoardPainter extends CustomPainter {
       );
     }
     canvas.restore();
+  }
+
+  void _paintDiagramHints(Canvas canvas, DiagramOverlay hints) {
+    const accent = Color(0xff6366f1), faint = Color(0x806366f1);
+    final px = 1 / view.scale;
+    void line(Offset a, Offset b, Color color) => canvas.drawPath(
+      dashPath(
+        Path()
+          ..moveTo(a.dx, a.dy)
+          ..lineTo(b.dx, b.dy),
+        LineDash.dashed,
+        2 * px,
+      ),
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2 * px,
+    );
+    if (hints.row case (final a, final b)) line(a, b, faint);
+    for (final slot in hints.slots) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(slot.rect, Radius.circular(8 * px)),
+        Paint()..color = const Color(0x0d6366f1),
+      );
+      _dashedRect(canvas, slot.rect, faint);
+      _paintText(
+        canvas,
+        slot.label,
+        slot.rect.deflate(6 * px),
+        faint.toARGB32(),
+        12 * px,
+      );
+    }
+    for (final (rect, color) in [
+      (hints.focus, accent),
+      (hints.target, const Color(0xff22c55e)),
+    ]) {
+      if (rect == null) continue;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(rect.inflate(5 * px), Radius.circular(8 * px)),
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2 * px,
+      );
+    }
+    for (final (a, b) in hints.links) {
+      line(a, b, accent);
+      canvas.drawCircle(b, 4 * px, Paint()..color = accent);
+    }
+    for (final stroke in hints.ink) {
+      paintObject(canvas, stroke, null);
+    }
   }
 
   void _dashedRect(Canvas canvas, Rect rect, Color color) {
@@ -1275,9 +1361,6 @@ class BoardPainter extends CustomPainter {
       color,
     );
     if (object.text.isNotEmpty) {
-      final mid = polyline[polyline.length ~/ 2];
-      final previous = polyline[math.max(0, polyline.length ~/ 2 - 1)];
-      final anchor = polyline.length.isEven ? (mid + previous) / 2 : mid;
       final painter = TextPainter(
         text: TextSpan(
           text: object.text,
@@ -1289,15 +1372,58 @@ class BoardPainter extends CustomPainter {
         textAlign: TextAlign.center,
         textDirection: TextDirection.ltr,
       )..layout(maxWidth: 240);
-      final box = Rect.fromCenter(
-        center: anchor,
-        width: painter.width + 8,
-        height: painter.height + 4,
+      final label = lineLabelRect(object, polyline, painter.size);
+      canvas.drawRect(
+        Rect.fromLTRB(
+          label.left - 4,
+          label.top - 2,
+          label.right + 4,
+          label.bottom + 2,
+        ),
+        Paint()..color = const Color(0xfff8f9fc),
       );
-      canvas.drawRect(box, Paint()..color = const Color(0xfff8f9fc));
-      painter.paint(canvas, box.topLeft + const Offset(4, 2));
+      painter.paint(canvas, label.topLeft);
       painter.dispose();
     }
+  }
+
+  /// The title of a frame in its top left corner; on a tab for the operator
+  /// and condition of a sequence frame.
+  static void _paintFrameTitle(Canvas canvas, BoardObject object) {
+    if (object.text.isEmpty) return;
+    final b = object.bounds;
+    final pad = object.fontSize * 0.4;
+    final painter = TextPainter(
+      text: TextSpan(
+        text: object.text,
+        style: TextStyle(
+          color: Color(object.textColor),
+          fontSize: object.fontSize,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      maxLines: 1,
+      ellipsis: '…',
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: math.max(1, b.width - pad * 3));
+    if (object.role == DiagramRole.boundary) {
+      painter.paint(canvas, b.topLeft + Offset(pad, pad * 0.5));
+      painter.dispose();
+      return;
+    }
+    final right = b.left + painter.width + pad * 2;
+    final bottom = b.top + painter.height + pad * 0.5;
+    final tab = Path()
+      ..moveTo(b.left, b.top)
+      ..lineTo(right + pad, b.top)
+      ..lineTo(right + pad, bottom - pad)
+      ..lineTo(right, bottom)
+      ..lineTo(b.left, bottom)
+      ..close();
+    canvas.drawPath(tab, Paint()..color = const Color(0xffe2e8f0));
+    canvas.drawPath(tab, _strokePaint(object));
+    painter.paint(canvas, b.topLeft + Offset(pad, pad * 0.25));
+    painter.dispose();
   }
 
   static void paintObject(Canvas canvas, BoardObject object, ui.Image? image) {
@@ -1329,6 +1455,10 @@ class BoardPainter extends CustomPainter {
         final detail = shapeDetailPath(object.shape, b);
         if (detail != null) {
           canvas.drawPath(dashPath(detail, object.dash, object.width), stroke);
+        }
+        if (isDiagramFrame(object)) {
+          _paintFrameTitle(canvas, object);
+          return;
         }
         if (object.text.isNotEmpty) {
           canvas.save();

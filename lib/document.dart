@@ -40,11 +40,38 @@ enum ShapeKind {
   manualInput,
   curve,
   elbow,
+  person,
+  queue,
 }
 
 enum LineDash { solid, dashed, dotted, dashDot, longDash }
 
 enum ArrowHead { none, arrow, triangle, circle, diamond }
+
+/// What an object means in a diagram. Lines with a role keep their geometry
+/// derived from the objects they are glued to. Persisted by name (only when
+/// set), so new roles are only appended.
+enum DiagramRole {
+  none,
+
+  /// Mind map branch from parent to child.
+  branch,
+
+  /// Flowchart connection, routed around its two shapes.
+  flow,
+
+  /// Sequence diagram: header box, its vertical line, a message between two
+  /// participants and a loop / opt / alt / par frame.
+  participant,
+  lifeline,
+  message,
+  fragment,
+
+  /// Architecture / collaboration diagram: a connection or message between
+  /// two components, and a frame around the components of one area.
+  link,
+  boundary,
+}
 
 const _keep = Object();
 
@@ -149,6 +176,7 @@ class BoardObject {
     ArrowHead? endHead,
     this.startId,
     this.endId,
+    this.role = DiagramRole.none,
   }) : points = List.unmodifiable(points),
        sourceIds = List.unmodifiable(sourceIds),
        childIds = List.unmodifiable(childIds),
@@ -186,6 +214,7 @@ class BoardObject {
   /// Objects the start / end of a line is glued to (connectors).
   final String? startId;
   final String? endId;
+  final DiagramRole role;
 
   BoardObject copyWith({
     Rect? bounds,
@@ -226,6 +255,7 @@ class BoardObject {
     endHead: endHead ?? this.endHead,
     startId: identical(startId, _keep) ? this.startId : startId as String?,
     endId: identical(endId, _keep) ? this.endId : endId as String?,
+    role: role,
   );
 
   /// Copy with a new identity (used by duplicate / paste / split).
@@ -251,6 +281,7 @@ class BoardObject {
         endHead: endHead,
         startId: startId,
         endId: endId,
+        role: role,
       );
 
   BoardObject translated(Offset delta) => copyWith(bounds: bounds.shift(delta));
@@ -279,6 +310,7 @@ class BoardObject {
     'endHead': endHead.name,
     'startId': startId,
     'endId': endId,
+    if (role != DiagramRole.none) 'role': role.name,
   };
 
   /// [validateData] can be disabled when the media payload is known to be
@@ -338,6 +370,9 @@ class BoardObject {
           : null,
       startId: optionalId(json['startId']),
       endId: optionalId(json['endId']),
+      role: json['role'] == null
+          ? DiagramRole.none
+          : _enum(DiagramRole.values, json['role']),
     );
     if (object.id.isEmpty ||
         (object.kind == ObjectKind.stroke && object.points.isEmpty)) {

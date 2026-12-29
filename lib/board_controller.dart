@@ -2,6 +2,7 @@ import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 
+import 'diagram.dart';
 import 'document.dart';
 import 'shape_geometry.dart';
 
@@ -209,15 +210,53 @@ class BoardController extends ChangeNotifier {
 
   /// Selected objects moved by [delta]. A selected line whose glued target
   /// stays behind is detached from it (as in PowerPoint).
-  List<BoardObject> movedSelection(Offset delta) => [
-    for (final o in selected)
-      o
-          .translated(delta)
-          .copyWith(
-            startId: selection.contains(o.startId) ? o.startId : null,
-            endId: selection.contains(o.endId) ? o.endId : null,
-          ),
-  ];
+  List<BoardObject> movedSelection(Offset delta) {
+    final moving = _withContents(selected);
+    final ids = {for (final o in moving) o.id};
+    return [
+      for (final o in moving)
+        o
+            .translated(delta)
+            .copyWith(
+              startId: _staysGlued(o, o.startId, ids) ? o.startId : null,
+              endId: _staysGlued(o, o.endId, ids) ? o.endId : null,
+            ),
+    ];
+  }
+
+  /// [objects] plus everything that lies inside the boundaries among them:
+  /// an area of an architecture diagram moves as a whole. Lines that are
+  /// glued to something outside follow by themselves.
+  List<BoardObject> _withContents(List<BoardObject> objects) {
+    final frames = [
+      for (final o in objects)
+        if (o.role == DiagramRole.boundary) o.bounds.inflate(0.5),
+    ];
+    if (frames.isEmpty) return objects;
+    bool inside(Rect r) =>
+        frames.any((f) => f.contains(r.topLeft) && f.contains(r.bottomRight));
+    final ids = {for (final o in objects) o.id};
+    final found = [
+      for (final o in page.objects)
+        if (!ids.contains(o.id) && isEditable(o) && inside(o.bounds)) o,
+    ];
+    ids.addAll([
+      for (final o in found)
+        if (!isLineObject(o)) o.id,
+    ]);
+    return [
+      ...objects,
+      for (final o in found)
+        if (!isLineObject(o) ||
+            [o.startId, o.endId].every((id) => id == null || ids.contains(id)))
+          o,
+    ];
+  }
+
+  /// Diagram lines are defined by what they connect, so they never detach
+  /// by moving (a dragged message only changes its row).
+  bool _staysGlued(BoardObject line, String? target, Set<String> moving) =>
+      line.role != DiagramRole.none || moving.contains(target);
 
   void moveSelection(Offset delta) {
     if (selection.isEmpty || delta == Offset.zero) return;
@@ -285,12 +324,23 @@ class BoardController extends ChangeNotifier {
   void deleteSelection() {
     if (selection.isEmpty) return;
     final removed = Set<String>.of(selection);
+    // A branch, message or lifeline means nothing without its ends.
+    removed.addAll([
+      for (final o in page.objects)
+        if (o.role != DiagramRole.none &&
+            (removed.contains(o.startId) || removed.contains(o.endId)) &&
+            isEditable(o))
+          o.id,
+    ]);
     // Hidden handwriting originals go away with the last result generated
     // from them.
     removed.addAll(
       _orphanedSources(
         page.objects.where((o) => !removed.contains(o.id)).toList(),
-        [for (final o in selected) ...o.sourceIds],
+        [
+          for (final o in page.objects)
+            if (removed.contains(o.id)) ...o.sourceIds,
+        ],
       ),
     );
     // Referenced raw inputs are preserved until their semantic result is removed.
@@ -520,6 +570,88 @@ class BoardController extends ChangeNotifier {
       ),
     );
     if (select) this.select({result.id});
+  }
+
+  /// Applies a diagram edit as one undo step. The [ink] it was recognised
+  /// from is kept on the hidden handwriting layer and linked to the results.
+  void applyDiagram(DiagramEdit edit, {List<BoardObject> ink = const []}) {
+    if (edit.isEmpty) return;
+    for (final id in [...edit.replaced.keys, ...edit.removed]) {
+      final old = index[id];
+      if (old == null || !isEditable(old)) {
+        throw StateError('図の一部がロックされているか、見つかりません。');
+      }
+    }
+    final keepsInk = ink.isNotEmpty && edit.inked.isNotEmpty;
+    final inkIds = [
+      if (keepsInk)
+        for (final s in ink) s.id,
+    ];
+    BoardObject link(BoardObject o) => keepsInk && edit.inked.contains(o.id)
+        ? o.copyWith(sourceIds: inkIds)
+        : o;
+    final added = [for (final o in edit.added) link(o)];
+    for (final o in [...added, ...edit.replaced.values]) {
+      if (!isEditable(o)) {
+        throw StateError('表示中の編集可能なレイヤーがありません。');
+      }
+      BoardObject.fromJson(o.toJson());
+    }
+    final ids = {for (final p in document.pages) ...p.objects.map((o) => o.id)};
+    if ([...edit.added, if (keepsInk) ...ink].any((o) => ids.contains(o.id))) {
+      throw StateError('Duplicate object IDs');
+    }
+    var objects = [
+      if (keepsInk)
+        for (final s in ink) s.copyWith(layerId: handwritingLayerId),
+      for (final o in added)
+        if (edit.behind.contains(o.id)) o,
+      for (final o in page.objects)
+        if (!edit.removed.contains(o.id)) link(edit.replaced[o.id] ?? o),
+      for (final o in added)
+        if (!edit.behind.contains(o.id)) o,
+    ];
+    if (objects.any(
+      (o) => [...o.sourceIds, ...o.childIds].any(edit.removed.contains),
+    )) {
+      throw StateError('他のオブジェクトが参照しています。関連する結果も選択してください。');
+    }
+    final orphans = _orphanedSources(objects, [
+      for (final id in [...edit.replaced.keys, ...edit.removed])
+        ...index[id]!.sourceIds,
+    ]);
+    objects = objects.where((o) => !orphans.contains(o.id)).toList();
+    commit(
+      withPage(
+        page.copyWith(
+          layers: keepsInk ? withHandwritingLayer(page.layers) : null,
+          objects: _withConnectors(objects, [
+            for (final o in added) o.id,
+            ...edit.replaced.keys,
+            ...edit.removed,
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /// Puts plain ink on page [pageId], which need not be the current one.
+  void addStrokes(String pageId, List<BoardObject> strokes) {
+    final target = document.pages.where((p) => p.id == pageId).firstOrNull;
+    if (target == null || strokes.isEmpty) return;
+    final layers = target.layers.where((l) => l.id != handwritingLayerId);
+    String layerOf(BoardObject s) =>
+        layers.any((l) => l.id == s.layerId) ? s.layerId : layers.last.id;
+    commit(
+      withPage(
+        target.copyWith(
+          objects: [
+            ...target.objects,
+            for (final s in strokes) s.copyWith(layerId: layerOf(s)),
+          ],
+        ),
+      ),
+    );
   }
 
   /// Undoes a handwriting or AI conversion: the original ink returns to the

@@ -21,6 +21,9 @@ import 'canvas_viewport.dart';
 import 'cloud_settings.dart';
 import 'cloud_sync.dart';
 import 'color_picker.dart';
+import 'diagram.dart';
+import 'diagram_bar.dart';
+import 'diagram_session.dart';
 import 'document.dart';
 import 'handwriting.dart';
 import 'shape_geometry.dart';
@@ -920,9 +923,11 @@ class _CanvasPageState extends State<CanvasPage> {
     onPause: () {
       unawaited(_stopRecording(save: true));
       unawaited(_stopVoiceCommand(cancel: true));
+      unawaited(_diagram.settle());
     },
   );
   late final AISession _ai;
+  late final DiagramSession _diagram;
   bool _desktop = false;
 
   /// Audio of the spoken AI command being recorded; completes on stop.
@@ -936,6 +941,18 @@ class _CanvasPageState extends State<CanvasPage> {
     _lastRevision = widget.document.revision;
     _board.addListener(_changed);
     _ai = AISession(_board)..addListener(_aiChanged);
+    _diagram = DiagramSession(
+      board: _board,
+      recognizer: _recognizer,
+      scale: () => _view.scale,
+      color: () => _style.color,
+      onError: widget.onError,
+      askText: (strokes, candidates) => showHandwritingDialog(
+        context,
+        strokes: strokes,
+        candidates: candidates,
+      ),
+    )..addListener(_aiChanged);
     _lifecycle;
     widget.onFinishHook?.call(_hooks, true);
   }
@@ -947,9 +964,11 @@ class _CanvasPageState extends State<CanvasPage> {
   Future<void> _finishPending() async {
     await _stopVoiceCommand(cancel: true);
     await _stopRecording(save: true);
+    await _diagram.settle();
   }
 
   bool _mediaBusy() =>
+      _diagram.pending ||
       _recording ||
       _recordingBusy ||
       _stopping != null ||
@@ -987,6 +1006,9 @@ class _CanvasPageState extends State<CanvasPage> {
     unawaited(_player?.dispose());
     widget.onFinishHook?.call(_hooks, false);
     _ai
+      ..removeListener(_aiChanged)
+      ..dispose();
+    _diagram
       ..removeListener(_aiChanged)
       ..dispose();
     _board.removeListener(_changed);
@@ -1277,6 +1299,22 @@ class _CanvasPageState extends State<CanvasPage> {
     lookup: (id) => _board.index[id],
   );
 
+  Future<void> _editDiagramText() async {
+    final target = _diagram.focused;
+    if (target == null) return;
+    final text = await _askText(
+      '文字を修正',
+      target.text,
+      multiline: target.text.contains('\n'),
+    );
+    if (!mounted || !widget.enabled || text == null) return;
+    if (_diagram.focused?.id != target.id) {
+      widget.onError(StateError('対象が変更されました。もう一度お試しください。'));
+      return;
+    }
+    _diagram.setFocusText(text);
+  }
+
   void _dismissShapeSuggestion() {
     _shapeSuggestionTimer?.cancel();
     if (_shapeSuggestion != null) setState(() => _shapeSuggestion = null);
@@ -1351,6 +1389,10 @@ class _CanvasPageState extends State<CanvasPage> {
   /// Pen barrel button / right click: applies the best candidate on show,
   /// otherwise switches between the pen and the handwriting tool.
   void _secondaryTap() {
+    if (_tool == BoardTool.diagram) {
+      _diagram.commitNow();
+      return;
+    }
     if (_tool == BoardTool.handwriting && _pendingStrokes.isNotEmpty) {
       final guess = _currentInkGuess;
       if (guess != null && guess.isNotEmpty) {
@@ -1424,6 +1466,7 @@ class _CanvasPageState extends State<CanvasPage> {
 
   Future<void> _back() async {
     await _stopRecording(save: true);
+    await _diagram.settle();
     if (mounted) await widget.onBack();
   }
 
@@ -2533,7 +2576,11 @@ class _CanvasPageState extends State<CanvasPage> {
           if (closed.isNotEmpty)
             _menu<ShapePreset>(
               tooltip: '図形の変更',
-              values: [...basicPresets, ...flowchartPresets],
+              values: [
+                ...basicPresets,
+                ...flowchartPresets,
+                ...architecturePresets,
+              ],
               item: (p) => Row(
                 children: [
                   _PresetIcon(p),
@@ -2713,9 +2760,12 @@ class _CanvasPageState extends State<CanvasPage> {
           backgroundColor: _tool == tool ? const Color(0xffeef0ff) : null,
         ),
         onPressed: () => setState(() {
-          if (tool == BoardTool.pen || tool == BoardTool.handwriting) {
+          if (tool == BoardTool.pen ||
+              tool == BoardTool.handwriting ||
+              tool == BoardTool.diagram) {
             _board.select({});
           }
+          if (tool != BoardTool.diagram) _diagram.commitNow();
           _tool = tool;
         }),
         icon: Icon(icon),
@@ -2770,6 +2820,27 @@ class _CanvasPageState extends State<CanvasPage> {
                     Icons.gesture,
                     '手書き文字（書いて文字に変換）',
                   ),
+                  _toolButton(
+                    BoardTool.diagram,
+                    Icons.account_tree_outlined,
+                    '図解（マインドマップ・フロー・シーケンス・構成図を手書きで作成）',
+                  ),
+                  if (_tool == BoardTool.diagram)
+                    for (final kind in DiagramKind.values)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 2),
+                        child: ChoiceChip(
+                          key: ValueKey('diagram-kind-${kind.name}'),
+                          visualDensity: VisualDensity.compact,
+                          showCheckmark: false,
+                          label: Text(
+                            kind.label,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          selected: _diagram.kind == kind,
+                          onSelected: (_) => _diagram.kind = kind,
+                        ),
+                      ),
                   _toolButton(BoardTool.eraser, Icons.auto_fix_normal, '消しゴム'),
                   if (_tool == BoardTool.eraser)
                     TextButton(
@@ -3092,6 +3163,17 @@ class _CanvasPageState extends State<CanvasPage> {
                                     onEditText: _editText,
                                     onError: widget.onError,
                                     aiPreview: _ai.overlay,
+                                    // Writing being recognised stays visible
+                                    // after switching tools.
+                                    diagram:
+                                        _tool == BoardTool.diagram ||
+                                            _diagram.pending
+                                        ? _diagram.overlay
+                                        : null,
+                                    onDiagramStroke: _diagram.addStroke,
+                                    onDiagramPen: (down) => down
+                                        ? _diagram.penDown()
+                                        : _diagram.penCancel(),
                                   );
                                 },
                               ),
@@ -3231,6 +3313,19 @@ class _CanvasPageState extends State<CanvasPage> {
                                         ],
                                       ),
                                     ),
+                                  ),
+                                ),
+                              ),
+                            if (_tool == BoardTool.diagram &&
+                                _ai.overlay == null)
+                              Positioned(
+                                top: 48,
+                                left: 8,
+                                right: 8,
+                                child: Center(
+                                  child: DiagramBar(
+                                    session: _diagram,
+                                    onEdit: _editDiagramText,
                                   ),
                                 ),
                               ),
@@ -3468,6 +3563,8 @@ String _shapeLabel(ShapeKind kind) => switch (kind) {
   ShapeKind.manualInput => '手操作入力',
   ShapeKind.curve => '曲線',
   ShapeKind.elbow => 'カギ線',
+  ShapeKind.person => '人物',
+  ShapeKind.queue => 'キュー',
 };
 
 String _headLabel(ArrowHead head) => switch (head) {
