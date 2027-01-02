@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/painting.dart' as painting;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ideaboard/ai_preview.dart';
 import 'package:ideaboard/ai_service.dart';
@@ -791,6 +792,105 @@ void main() {
       ['会議AI plan', '会儀AI plan', '会議AI p1an'],
     );
     expect(combineSegments([[], []]), isEmpty);
+  });
+
+  test('Handwriting alternatives prefer dictionary words', () async {
+    const words = {'会議', 'AI', 'plan', 'ideaboard'};
+    Future<List<int>> score(List<String> texts) async => [
+      for (final t in texts)
+        t.split(RegExp(r'(?<=議|儀)|\s')).where((w) => !words.contains(w)).length,
+    ];
+    // The recogniser's best reading stays first; its word-checked version
+    // follows, then the other readings by how word-like they are.
+    expect(
+      await rankCandidates([
+        ['会儀', '会議', '解儀'],
+        ['AI'],
+        ['p1an', 'pIan', 'plan'],
+      ], score),
+      ['会儀AI p1an', '会議AI plan', '会議AI p1an', '会儀AI plan', '会儀AI pIan'],
+    );
+    // A reading that is already fine is not duplicated.
+    expect(
+      await rankCandidates([
+        ['ideaboard', 'ideab0ard'],
+      ], score),
+      ['ideaboard', 'ideab0ard'],
+    );
+    // Words missing from the dictionary are still offered first.
+    expect(
+      (await rankCandidates([
+        ['Qwzx', 'plan'],
+      ], score)).first,
+      'Qwzx',
+    );
+    // ML Kit gives whole-text readings: one segment of alternatives.
+    expect(
+      await rankCandidates([
+        ['会儀', '解儀', '会議'],
+      ], score),
+      ['会儀', '会議', '解儀'],
+    );
+  });
+
+  test('Recognised text matches the handwriting and never wraps', () {
+    BoardObject ink(Rect bounds) => BoardObject(
+      id: newId(),
+      kind: ObjectKind.stroke,
+      bounds: bounds,
+      points: [
+        InkPoint(Offset.zero),
+        InkPoint(bounds.size.bottomRight(Offset.zero)),
+      ],
+    );
+    int paintedLines(BoardObject text) {
+      // Laid out as the canvas paints text boxes.
+      final painter = painting.TextPainter(
+        text: painting.TextSpan(
+          text: text.text,
+          style: painting.TextStyle(fontSize: text.width),
+        ),
+        textDirection: painting.TextDirection.ltr,
+      )..layout(maxWidth: text.bounds.width);
+      final lines = painter.computeLineMetrics().length;
+      painter.dispose();
+      return lines;
+    }
+
+    // Sized by the height when the text fits the handwriting's width.
+    final fits = recognizedText(
+      [ink(const Rect.fromLTWH(10, 20, 300, 60))],
+      '会議',
+      'l',
+    );
+    expect(fits.width, 42);
+    expect(fits.bounds.topLeft, const Offset(10, 20));
+    expect(paintedLines(fits), 1);
+    // Shrunk to about the handwriting's width instead of wrapping.
+    final wide = recognizedText(
+      [ink(const Rect.fromLTWH(0, 0, 300, 60))],
+      'ホワイトボード会議',
+      'l',
+    );
+    expect(wide.width, lessThan(42));
+    expect(wide.bounds.width, lessThanOrEqualTo(300 * 1.1 + 8));
+    expect(paintedLines(wide), 1);
+    // Even at the smallest size the text stays on one line.
+    final tiny = recognizedText(
+      [ink(const Rect.fromLTWH(0, 0, 60, 30))],
+      'ABCDEFGHIJKLMNOP',
+      'l',
+    );
+    expect(tiny.width, 12);
+    expect(paintedLines(tiny), 1);
+    // Explicit line breaks are kept, each line sized by its share of height.
+    final twoLines = recognizedText(
+      [ink(const Rect.fromLTWH(0, 0, 300, 120))],
+      '会議\n資料',
+      'l',
+    );
+    expect(twoLines.width, 42);
+    expect(paintedLines(twoLines), 2);
   });
 
   test('Pages can be deleted (undoably) but never the last one', () {

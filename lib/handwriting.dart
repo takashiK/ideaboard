@@ -79,8 +79,48 @@ class WindowsHandwritingRecognizer implements HandwritingRecognizer {
       for (final segment in result ?? const [])
         [for (final c in segment as List<Object?>) c as String],
     ];
+    return _rankOrCombine(segments);
+  }
+}
+
+/// Word checker implemented by each platform runner
+/// (windows/runner/word_checker.cpp, android WordChecker.kt, ios AppDelegate).
+const _wordChannel = MethodChannel('ideaboard/handwriting');
+
+Future<List<int>> _scoreWords(List<String> texts) async {
+  final scores = await _wordChannel.invokeListMethod<int>('scoreWords', texts);
+  if (scores == null || scores.length != texts.length) {
+    throw PlatformException(code: 'bad_scores');
+  }
+  return scores;
+}
+
+/// [rankCandidates] when the platform can check words, otherwise the
+/// recogniser's own order.
+Future<List<String>> _rankOrCombine(List<List<String>> segments) async {
+  try {
+    return await rankCandidates(segments, _scoreWords);
+  } on PlatformException {
+    return combineSegments(segments);
+  } on MissingPluginException {
     return combineSegments(segments);
   }
+}
+
+String _joinSegments(List<String> parts) {
+  final ascii = RegExp(r'[A-Za-z0-9]');
+  final buffer = StringBuffer();
+  for (final part in parts) {
+    final previous = buffer.isEmpty ? '' : buffer.toString()[buffer.length - 1];
+    if (previous.isNotEmpty &&
+        ascii.hasMatch(previous) &&
+        part.isNotEmpty &&
+        ascii.hasMatch(part[0])) {
+      buffer.write(' ');
+    }
+    buffer.write(part);
+  }
+  return buffer.toString();
 }
 
 /// Joins per-segment candidates into up to [limit] whole-text candidates:
@@ -91,36 +131,80 @@ List<String> combineSegments(List<List<String>> segments, {int limit = 5}) {
       if (s.isNotEmpty) s,
   ];
   if (usable.isEmpty) return const [];
-  String join(List<String> parts) {
-    final buffer = StringBuffer();
-    for (final part in parts) {
-      final previous = buffer.isEmpty
-          ? ''
-          : buffer.toString()[buffer.length - 1];
-      final ascii = RegExp(r'[A-Za-z0-9]');
-      if (previous.isNotEmpty &&
-          ascii.hasMatch(previous) &&
-          part.isNotEmpty &&
-          ascii.hasMatch(part[0])) {
-        buffer.write(' ');
-      }
-      buffer.write(part);
-    }
-    return buffer.toString();
-  }
-
   final best = [for (final s in usable) s.first];
-  final results = <String>{join(best)};
+  final results = <String>{_joinSegments(best)};
   for (var rank = 1; results.length < limit; rank++) {
     var added = false;
     for (var i = 0; i < usable.length && results.length < limit; i++) {
       if (rank >= usable[i].length) continue;
       added = true;
-      results.add(join([...best]..[i] = usable[i][rank]));
+      results.add(_joinSegments([...best]..[i] = usable[i][rank]));
     }
     if (!added) break;
   }
   return results.toList();
+}
+
+/// Like [combineSegments], but checks the readings against a dictionary.
+/// [score] rates texts (lower = more word-like). The recogniser's own best
+/// reading stays first so that words missing from the dictionary are never
+/// "corrected" away. Next comes that reading with every segment swapped for
+/// its most word-like alternative (when that differs), then the remaining
+/// variants, most word-like first.
+Future<List<String>> rankCandidates(
+  List<List<String>> segments,
+  Future<List<int>> Function(List<String> texts) score, {
+  int limit = 5,
+}) async {
+  final usable = [
+    for (final s in segments)
+      if (s.isNotEmpty) s,
+  ];
+  if (usable.isEmpty) return const [];
+  final best = [for (final s in usable) s.first];
+  final first = _joinSegments(best);
+  // variants[i][rank] is the best reading with segment i read as rank.
+  final variants = [
+    for (var i = 0; i < usable.length; i++)
+      [
+        for (final reading in usable[i])
+          _joinSegments([...best]..[i] = reading),
+      ],
+  ];
+  final order = <String>[first];
+  for (var rank = 1; ; rank++) {
+    var added = false;
+    for (final v in variants) {
+      if (rank >= v.length) continue;
+      added = true;
+      if (!order.contains(v[rank])) order.add(v[rank]);
+    }
+    if (!added) break;
+  }
+  final scores = await score(order);
+  final scoreOf = {for (var i = 0; i < order.length; i++) order[i]: scores[i]};
+
+  final checked = List.of(best);
+  for (var i = 0; i < usable.length; i++) {
+    var lowest = scoreOf[first]!;
+    for (var rank = 1; rank < usable[i].length; rank++) {
+      final s = scoreOf[variants[i][rank]]!;
+      if (s < lowest) {
+        lowest = s;
+        checked[i] = usable[i][rank];
+      }
+    }
+  }
+  final rest = [for (var i = 1; i < order.length; i++) (i, order[i])]
+    ..sort((a, b) {
+      final byScore = scoreOf[a.$2]!.compareTo(scoreOf[b.$2]!);
+      return byScore != 0 ? byScore : a.$1.compareTo(b.$1);
+    });
+  return {
+    first,
+    _joinSegments(checked),
+    for (final (_, text) in rest) text,
+  }.take(limit).toList();
 }
 
 /// Google ML Kit digital ink (Android / iOS). The Japanese model (~20 MB) is
@@ -153,27 +237,58 @@ class MlKitHandwritingRecognizer implements HandwritingRecognizer {
               ],
         ];
       final recognizer = mlkit.DigitalInkRecognizer(languageCode: _language);
+      final List<String> readings;
       try {
         final candidates = await recognizer.recognize(ink);
-        return [
-          for (final c in candidates.take(5))
+        readings = [
+          for (final c in candidates)
             if (c.text.isNotEmpty) c.text,
         ];
       } finally {
         await recognizer.close();
       }
+      // ML Kit reads the whole ink at once: one segment of alternatives.
+      return await _rankOrCombine([readings]);
     } on PlatformException catch (error) {
       throw StateError('手書き認識に失敗しました: ${error.message ?? error.code}');
     }
   }
 }
 
-/// Font size that roughly matches the height of the handwriting.
-double estimateFontSize(List<BoardObject> strokes) {
-  final bounds = strokes
-      .map((s) => s.bounds)
-      .reduce((a, b) => a.expandToInclude(b));
-  return (bounds.height * 0.7).clamp(12, 96).roundToDouble();
+const _minRecognizedFontSize = 12.0;
+
+/// Font size at which [text] roughly covers the handwriting [bounds]: sized by
+/// the height of one handwritten line, then shrunk so the widest line is not
+/// much wider than the handwriting.
+double fitFontSize(String text, Rect bounds) {
+  final lines = math.max(1, '\n'.allMatches(text).length + 1);
+  var size = (bounds.height / lines * 0.7)
+      .clamp(_minRecognizedFontSize, 96)
+      .roundToDouble();
+  final width = _singleLineSize(text, size).width;
+  // Handwriting is rarely spaced evenly, so allow a little overflow.
+  final limit = bounds.width * 1.1;
+  if (width > limit && width > 0) {
+    size = math.max(
+      _minRecognizedFontSize,
+      (size * limit / width).floorToDouble(),
+    );
+  }
+  return size;
+}
+
+/// Size of [text] laid out without wrapping (only explicit line breaks).
+Size _singleLineSize(String text, double fontSize) {
+  final painter = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: TextStyle(fontSize: fontSize),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+  final size = painter.size;
+  painter.dispose();
+  return size;
 }
 
 /// Shows the original ink, recognition candidates and an editable field.
@@ -346,31 +461,25 @@ BoardObject recognizedText(
   String text,
   String layerId,
 ) {
-  final fontSize = estimateFontSize(strokes);
   final bounds = strokes
       .map((s) => s.bounds)
       .reduce((a, b) => a.expandToInclude(b));
-  final painter = TextPainter(
-    text: TextSpan(
-      text: text,
-      style: TextStyle(fontSize: fontSize),
-    ),
-    textDirection: TextDirection.ltr,
-  )..layout(maxWidth: math.max(bounds.width, 320));
-  final result = BoardObject(
+  final fontSize = fitFontSize(text, bounds);
+  // Never wrap: the box is as wide as the text, with slack so that rounding
+  // during painting cannot push the last glyph onto a new line.
+  final size = _singleLineSize(text, fontSize);
+  return BoardObject(
     id: newId(),
     kind: ObjectKind.text,
     bounds: Rect.fromLTWH(
       bounds.left,
       bounds.top,
-      math.max(40, painter.width + 8),
-      painter.height + 8,
+      math.max(40, size.width.ceilToDouble() + 8),
+      size.height.ceilToDouble() + 8,
     ),
     text: text,
     width: fontSize,
     color: strokes.first.color,
     layerId: layerId,
   );
-  painter.dispose();
-  return result;
 }

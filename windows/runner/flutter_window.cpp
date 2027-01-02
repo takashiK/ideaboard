@@ -2,6 +2,7 @@
 
 #include <flutter/standard_method_codec.h>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <thread>
@@ -9,17 +10,37 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "handwriting_recognizer.h"
+#include "word_checker.h"
 
 namespace {
 
 constexpr UINT kRecognitionDone = WM_APP + 0x31;
 
+// Work done on a worker thread whose reply is sent on the platform thread.
 struct RecognitionJob {
   std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
-  RecognitionSegments segments;
+  flutter::EncodableValue value;
   std::string error;
   bool ok = false;
 };
+
+void RunJob(HWND hwnd,
+            std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                result,
+            std::function<void(RecognitionJob*)> work) {
+  auto* job = new RecognitionJob();
+  job->result = std::move(result);
+  std::thread([job, hwnd, work = std::move(work)]() {
+    work(job);
+    if (!PostMessage(hwnd, kRecognitionDone, 0,
+                     reinterpret_cast<LPARAM>(job))) {
+      // The window is gone (app exiting): the engine may already be
+      // destroyed, so the reply must not be sent or destructed.
+      job->result.release();
+      delete job;
+    }
+  }).detach();
+}
 
 }  // namespace
 
@@ -53,6 +74,27 @@ bool FlutterWindow::OnCreate() {
           const flutter::MethodCall<flutter::EncodableValue>& call,
           std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
               result) {
+        if (call.method_name() == "scoreWords") {
+          std::vector<std::string> texts;
+          if (const auto* list =
+                  std::get_if<flutter::EncodableList>(call.arguments())) {
+            for (const auto& item : *list) {
+              if (const auto* text = std::get_if<std::string>(&item)) {
+                texts.push_back(*text);
+              }
+            }
+          }
+          RunJob(hwnd, std::move(result),
+                 [texts = std::move(texts)](RecognitionJob* job) {
+                   flutter::EncodableList scores;
+                   for (const int score : ScoreWords(texts)) {
+                     scores.emplace_back(score);
+                   }
+                   job->value = flutter::EncodableValue(std::move(scores));
+                   job->ok = true;
+                 });
+          return;
+        }
         if (call.method_name() != "recognize") {
           result->NotImplemented();
           return;
@@ -85,20 +127,21 @@ bool FlutterWindow::OnCreate() {
           result->Error("bad_args", "strokes are required");
           return;
         }
-        auto* job = new RecognitionJob();
-        job->result = std::move(result);
-        std::thread([job, hwnd, strokes = std::move(strokes), language]() {
-          job->ok = RecognizeHandwriting(strokes, language, &job->segments,
-                                         &job->error);
-          // The reply must be sent on the platform thread.
-          if (!PostMessage(hwnd, kRecognitionDone, 0,
-                           reinterpret_cast<LPARAM>(job))) {
-            // The window is gone (app exiting): the engine may already be
-            // destroyed, so the reply must not be sent or destructed.
-            job->result.release();
-            delete job;
-          }
-        }).detach();
+        RunJob(hwnd, std::move(result),
+               [strokes = std::move(strokes), language](RecognitionJob* job) {
+                 RecognitionSegments segments;
+                 job->ok = RecognizeHandwriting(strokes, language, &segments,
+                                                &job->error);
+                 flutter::EncodableList values;
+                 for (const auto& candidates : segments) {
+                   flutter::EncodableList segment;
+                   for (const auto& candidate : candidates) {
+                     segment.emplace_back(candidate);
+                   }
+                   values.emplace_back(std::move(segment));
+                 }
+                 job->value = flutter::EncodableValue(std::move(values));
+               });
       });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
@@ -136,15 +179,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     } else if (!job->ok) {
       job->result->Error("recognition_failed", job->error);
     } else {
-      flutter::EncodableList segments;
-      for (const auto& candidates : job->segments) {
-        flutter::EncodableList values;
-        for (const auto& candidate : candidates) {
-          values.emplace_back(candidate);
-        }
-        segments.emplace_back(std::move(values));
-      }
-      job->result->Success(flutter::EncodableValue(std::move(segments)));
+      job->result->Success(job->value);
     }
     return 0;
   }
